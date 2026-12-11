@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="images/app_logo.jpeg" alt="Lawn Dart OS Logo" width="320" />
+  <img src="ground_station/frontend/public/bliss-bg.jpg" alt="Lawn Dart OS Banner" width="680" />
 </p>
 
 # Lawn Dart OS
