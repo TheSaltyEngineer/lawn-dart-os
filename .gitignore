@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+*.textClipping
+.history/
+
+# PlatformIO
+.pio/
+firmware/**/.pio/
+
+# Python / Backend
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+ground_station/backend/logs/*.csv
+
+# Node / Frontend
+node_modules/
+ground_station/frontend/dist/
+npm-debug.log*

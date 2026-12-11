@@ -1,0 +1,286 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  background-color: #0B0F19;
+  color: #f1f5f9;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* uPlot mission-control defaults */
+.uplot {
+  font-family: "JetBrains Mono", "SF Mono", Menlo, Monaco, monospace !important;
+}
+
+.u-legend {
+  font-size: 11px !important;
+  color: #94a3b8 !important;
+  padding-top: 4px !important;
+}
+
+dialog::backdrop {
+  background: rgba(5, 8, 16, 0.78);
+  backdrop-filter: blur(4px);
+}
+
+/* ============================================================================
+   macOS Frosted Glass + Bliss Light Mode
+   ============================================================================ */
+html.theme-xp {
+  color-scheme: light;
+}
+
+html.theme-xp body,
+html.theme-xp .min-h-screen {
+  background-color: #38bdf8 !important;
+  background-image: url("/bliss-bg.jpg") !important;
+  background-size: cover !important;
+  background-position: center center !important;
+  background-attachment: fixed !important;
+  color: #0f172a !important;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+}
+
+/* macOS Translucent Menu Bar / Header */
+html.theme-xp header {
+  background: rgba(255, 255, 255, 0.58) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.65) !important;
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.08), inset 0 -1px 0 rgba(15, 23, 42, 0.06);
+  color: #0f172a !important;
+}
+
+html.theme-xp header h1 {
+  color: #0f172a !important;
+  text-shadow: none;
+}
+
+html.theme-xp header p {
+  color: #475569 !important;
+}
+
+/* macOS System Blue Rocket App Badge */
+html.theme-xp header .rounded-lg.border-cyan-500\/40 {
+  background: linear-gradient(180deg, #38bdf8 0%, #007aff 100%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.5) !important;
+  color: #ffffff !important;
+  border-radius: 10px !important;
+  box-shadow: 0 2px 8px rgba(0, 122, 255, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+/* macOS Segmented Nav & Status Pills */
+html.theme-xp header nav,
+html.theme-xp header .bg-\[\#0B0F19\] {
+  background: rgba(15, 23, 42, 0.07) !important;
+  border: 1px solid rgba(15, 23, 42, 0.1) !important;
+  border-radius: 10px !important;
+  color: #0f172a !important;
+}
+
+html.theme-xp header nav button {
+  color: #334155 !important;
+  border-radius: 8px !important;
+}
+
+html.theme-xp header nav button.bg-cyan-500\/15 {
+  background: rgba(255, 255, 255, 0.92) !important;
+  color: #007aff !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
+}
+
+html.theme-xp header select,
+html.theme-xp header option {
+  color: #0f172a !important;
+}
+
+html.theme-xp header option {
+  background-color: #ffffff !important;
+}
+
+html.theme-xp header .text-slate-200,
+html.theme-xp header .text-slate-300 {
+  color: #0f172a !important;
+}
+
+html.theme-xp header .text-slate-400,
+html.theme-xp header .text-slate-500 {
+  color: #475569 !important;
+}
+
+html.theme-xp header .text-cyan-300 {
+  color: #007aff !important;
+}
+
+html.theme-xp header .text-emerald-400 {
+  color: #15803d !important;
+}
+
+/* macOS Frosted Glass Window Cards */
+html.theme-xp main section {
+  background: rgba(255, 255, 255, 0.68) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.78) !important;
+  border-radius: 16px !important;
+  box-shadow:
+    0 12px 36px rgba(15, 23, 42, 0.14),
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  color: #0f172a !important;
+}
+
+/* Soft Translucent Glass Telemetry Wells */
+html.theme-xp main section .bg-\[\#0B0F19\],
+html.theme-xp main section .bg-\[\#0B0F19\]\/60 {
+  background: rgba(255, 255, 255, 0.78) !important;
+  border: 1px solid rgba(15, 23, 42, 0.1) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  color: #0f172a !important;
+}
+
+/* Headings & High-Contrast Typography in Light Mode */
+html.theme-xp main h2,
+html.theme-xp main h3 {
+  color: #0f172a !important;
+}
+
+html.theme-xp main .text-slate-100,
+html.theme-xp main .text-slate-200,
+html.theme-xp main .text-slate-300 {
+  color: #0f172a !important;
+}
+
+html.theme-xp main .text-slate-400,
+html.theme-xp main .text-slate-500 {
+  color: #334155 !important;
+}
+
+html.theme-xp main .text-cyan-200,
+html.theme-xp main .text-cyan-300,
+html.theme-xp main .text-cyan-400,
+html.theme-xp main .text-sky-300,
+html.theme-xp main .text-sky-400 {
+  color: #0369a1 !important;
+}
+
+html.theme-xp main .text-emerald-300,
+html.theme-xp main .text-emerald-400 {
+  color: #15803d !important;
+}
+
+html.theme-xp main .text-amber-300,
+html.theme-xp main .text-amber-400,
+html.theme-xp main .text-orange-300,
+html.theme-xp main .text-orange-400 {
+  color: #b45309 !important;
+}
+
+html.theme-xp main .text-purple-300,
+html.theme-xp main .text-purple-400 {
+  color: #6d28d9 !important;
+}
+
+html.theme-xp main .text-pink-300,
+html.theme-xp main .text-pink-400,
+html.theme-xp main .text-rose-300,
+html.theme-xp main .text-rose-400 {
+  color: #be123c !important;
+}
+
+html.theme-xp header .text-amber-300,
+html.theme-xp header .text-amber-400 {
+  color: #b45309 !important;
+}
+
+html.theme-xp header .text-emerald-300,
+html.theme-xp header .text-emerald-400 {
+  color: #15803d !important;
+}
+
+html.theme-xp header .text-rose-300,
+html.theme-xp header .text-rose-400 {
+  color: #be123c !important;
+}
+
+/* Soft light pill badges (overrides dark bg-slate-800 badges like port labels) */
+html.theme-xp main .bg-slate-800,
+html.theme-xp main .bg-slate-800\/70 {
+  background: rgba(15, 23, 42, 0.09) !important;
+  color: #1e293b !important;
+}
+
+/* Light-mode modal dialog readability */
+html.theme-xp dialog {
+  background: rgba(255, 255, 255, 0.94) !important;
+  color: #0f172a !important;
+  border-color: rgba(15, 23, 42, 0.15) !important;
+}
+
+html.theme-xp dialog .text-slate-100,
+html.theme-xp dialog .text-slate-300 {
+  color: #0f172a !important;
+}
+
+html.theme-xp dialog .text-slate-400 {
+  color: #334155 !important;
+}
+
+/* macOS Translucent Pill Buttons */
+html.theme-xp main button:not(.bg-cyan-500):not(.bg-rose-600) {
+  background: rgba(255, 255, 255, 0.72) !important;
+  border: 1px solid rgba(15, 23, 42, 0.12) !important;
+  border-radius: 8px !important;
+  color: #0f172a !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+html.theme-xp main button:not(.bg-cyan-500):not(.bg-rose-600):hover {
+  background: rgba(255, 255, 255, 0.92) !important;
+}
+
+html.theme-xp main button.bg-cyan-500 {
+  background: linear-gradient(180deg, #1e90ff 0%, #007aff 100%) !important;
+  border: 1px solid rgba(0, 122, 255, 0.5) !important;
+  border-radius: 8px !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 8px rgba(0, 122, 255, 0.3);
+}
+
+/* Inputs & Selects */
+html.theme-xp main input[type="text"],
+html.theme-xp main select {
+  background: rgba(255, 255, 255, 0.78) !important;
+  border: 1px solid rgba(15, 23, 42, 0.14) !important;
+  border-radius: 8px !important;
+  color: #0f172a !important;
+}
+
+/* uPlot Chart Container */
+html.theme-xp .uplot {
+  background: rgba(255, 255, 255, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  border-radius: 12px;
+  padding: 6px;
+}
+
+html.theme-xp .u-legend {
+  color: #1e293b !important;
+}
+
+/* macOS Translucent Glass Backdrop for 3D & 2D Viewports */
+html.theme-xp main .bg-\[\#070B14\] {
+  background: rgba(255, 255, 255, 0.32) !important;
+  border: 1px solid rgba(255, 255, 255, 0.65) !important;
+  border-radius: 12px !important;
+}

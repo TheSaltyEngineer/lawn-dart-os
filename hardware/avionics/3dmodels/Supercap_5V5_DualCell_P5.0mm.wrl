@@ -1,0 +1,135 @@
+#VRML V2.0 utf8
+
+Transform {
+  translation 0.00000 -0.00000 2.51969
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.080 0.160 0.420
+          specularColor 0.15 0.15 0.15
+          shininess 0.30
+        }
+      }
+      geometry Box { size 4.48819 2.20472 4.56693 }
+    }
+  ]
+}
+
+Transform {
+  translation -1.10236 -0.00000 2.51969
+  rotation 1 0 0 1.5707963
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.080 0.160 0.420
+          specularColor 0.5 0.5 0.5
+          shininess 0.35
+        }
+      }
+      geometry Cylinder { radius 1.12205 height 4.64567 }
+    }
+  ]
+}
+
+Transform {
+  translation 1.10236 -0.00000 2.51969
+  rotation 1 0 0 1.5707963
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.080 0.160 0.420
+          specularColor 0.5 0.5 0.5
+          shininess 0.35
+        }
+      }
+      geometry Cylinder { radius 1.12205 height 4.64567 }
+    }
+  ]
+}
+
+Transform {
+  translation -1.10236 -0.00000 4.85039
+  rotation 1 0 0 1.5707963
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.760 0.780 0.800
+          specularColor 0.5 0.5 0.5
+          shininess 0.60
+        }
+      }
+      geometry Cylinder { radius 0.82677 height 0.04724 }
+    }
+  ]
+}
+
+Transform {
+  translation 1.10236 -0.00000 4.85039
+  rotation 1 0 0 1.5707963
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.760 0.780 0.800
+          specularColor 0.5 0.5 0.5
+          shininess 0.60
+        }
+      }
+      geometry Cylinder { radius 0.82677 height 0.04724 }
+    }
+  ]
+}
+
+Transform {
+  translation -2.25197 -0.00000 2.51969
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.940 0.940 0.940
+          specularColor 0.15 0.15 0.15
+          shininess 0.20
+        }
+      }
+      geometry Box { size 0.04724 0.70866 3.85827 }
+    }
+  ]
+}
+
+Transform {
+  translation -0.98425 -0.00000 -0.19685
+  rotation 1 0 0 1.5707963
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.760 0.780 0.800
+          specularColor 0.5 0.5 0.5
+          shininess 0.60
+        }
+      }
+      geometry Cylinder { radius 0.11811 height 1.02362 }
+    }
+  ]
+}
+
+Transform {
+  translation 0.98425 -0.00000 -0.19685
+  rotation 1 0 0 1.5707963
+  children [
+    Shape {
+      appearance Appearance {
+        material Material {
+          diffuseColor 0.760 0.780 0.800
+          specularColor 0.5 0.5 0.5
+          shininess 0.60
+        }
+      }
+      geometry Cylinder { radius 0.11811 height 1.02362 }
+    }
+  ]
+}

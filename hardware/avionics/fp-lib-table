@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "LawnDart_Avionics")(type "KiCad")(uri "${KIPRJMOD}/LawnDart_Avionics.pretty")(options "")(descr "Lawn Dart OS Avionics custom footprints"))
+)
