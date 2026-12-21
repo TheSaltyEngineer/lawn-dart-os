@@ -40,6 +40,19 @@ Both `flight_tx` and `ground_rx` use the standard Wio-SX1262 XIAO header mapping
 
 ---
 
+## Quick Install via Homebrew (macOS)
+
+Install the prebuilt **Lawn Dart OS** desktop app directly into `/Applications` (automatically installs `python@3.14` if needed):
+
+```bash
+brew tap TheSaltyEngineer/lawn-dart-os https://github.com/TheSaltyEngineer/lawn-dart-os.git
+brew install --cask --no-quarantine TheSaltyEngineer/lawn-dart-os/lawn-dart-os
+```
+
+*(Passed `--no-quarantine` because the bundle is ad-hoc signed rather than Apple Developer notarized.)*
+
+---
+
 ## Step-by-Step Setup (macOS)
 
 ### Step 1: Install Prerequisites
@@ -148,6 +161,8 @@ Output: `dist/Lawn-Dart-OS.dmg`
 ## Project Structure
 
 ```text
+├── Casks/
+│   └── lawn-dart-os.rb         # Homebrew Cask for one-command macOS install
 ├── firmware/
 │   ├── common/
 │   │   └── afh_protocol.h      # Shared 16-ch AFH, Recovery, Command/ACK & Dump protocol
