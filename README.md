@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="images/app_icon.png" alt="Lawn Dart OS Icon" width="220" />
+  <img src="https://raw.githubusercontent.com/TheSaltyEngineer/lawn-dart-os/main/images/app_icon.png" alt="Lawn Dart OS Icon" width="220" />
 </p>
 
 # Lawn Dart OS
 
-**Lawn Dart OS** is a complete rocket flight computer, 902–928 MHz adaptive frequency-hopping (AFH) LoRa ground receiver, and mission-control web dashboard built for the **Seeed XIAO nRF52840 Sense** + **Wio-SX1262**.
+**Lawn Dart OS** is a rocket flight computer, 902–928 MHz AFH LoRa link, and mission-control dashboard for the **Seeed XIAO nRF52840 Sense** + **Wio-SX1262**.
 
-- **Flight Computer (`firmware/flight_tx`)**: Samples the onboard LSM6DS3 6-axis IMU + LiPo battery voltage at **100 Hz**, logs every sample to the onboard **2 MB QSPI flash**, and streams live telemetry at **~14.3 Hz (`70 ms` slot)** over **16-channel AFH LoRa** (`903.0–925.5 MHz`, stride-7 hop sequence, automatic `-88 dBm` blacklisting / `-95 dBm` recovery). Includes **Post-Landing Long-Range Recovery Mode** (`SF10 / 125 kHz / 22 dBm`), **Bidirectional Pad/Standby/Recovery Command Windows** (zero in-flight RX overhead), automatic low-power **Standby Mode**, and a 3-sample median spike filter.
-- **Ground Station Receiver (`firmware/ground_rx`)**: Passively tracks the 16-channel AFH hop sequence and automatically probes `SF10 / 125 kHz` Recovery beacons, validates sync bytes + CRC-16, streams RSSI/SNR/channel/mode as NDJSON over USB Serial & BLE UART, and relays uplink commands (best recovery channel selection, remote flash info/erase, and wireless LoRa flash dump) during rocket command windows.
-- **Mission Control (`ground_station/`)**: FastAPI + React/Vite/Tailwind/uPlot dashboard with auto-discovery, **LIVE TELEMETRY** (30s sliding-window IMU charts, Peak-G hold, drift-free 6-DOF quaternion AHRS attitude indicator), **FLASH & LOGS** (100 Hz USB flash dump & CSV viewer), and **DEVELOPER** (16-channel AFH spectrum analyzer, live hop waterfall, bidirectional LoRa controls, and dual-RX Antenna A/B benchmark). Also ships with a self-contained macOS `.app` / `.dmg` packager.
+- **Flight Computer (`firmware/flight_tx`)**: 100 Hz IMU + 2 MB QSPI flash logger with 16-channel AFH LoRa telemetry (~14.3 Hz), automatic Standby, and post-landing `SF10 / 125 kHz` Recovery Mode.
+- **Ground Receiver (`firmware/ground_rx`)**: Follows AFH & Recovery channels, streams validated telemetry over USB Serial & BLE UART, and sends uplink commands during pad/standby/recovery windows.
+- **Mission Control (`ground_station/`)**: FastAPI + React dashboard for live IMU/AHRS telemetry, USB & wireless LoRa flash recovery, AFH spectrum diagnostics, and dual-RX antenna benchmarking.
 
 ---
 
@@ -46,7 +46,8 @@ Install the prebuilt **Lawn Dart OS** desktop app directly into `/Applications` 
 
 ```bash
 brew tap TheSaltyEngineer/lawn-dart-os https://github.com/TheSaltyEngineer/lawn-dart-os.git
-brew install --cask --no-quarantine TheSaltyEngineer/lawn-dart-os/lawn-dart-os
+brew trust --cask thesaltyengineer/lawn-dart-os/lawn-dart-os
+brew install --cask --no-quarantine thesaltyengineer/lawn-dart-os/lawn-dart-os
 ```
 
 *(Passed `--no-quarantine` because the bundle is ad-hoc signed rather than Apple Developer notarized.)*
