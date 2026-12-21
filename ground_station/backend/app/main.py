@@ -1,4 +1,5 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -6,15 +7,24 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from .models import (
     EraseResponse,
     FlashInfoResponse,
     LogFileInfo,
+    LoraAckResponse,
+    LoraDumpStartRequest,
+    LoraSetRecChRequest,
+    RxCommandRequest,
+    RxCommandResponse,
     SelectPortRequest,
     StandbyModeRequest,
     StandbyModeResponse,
     StatusResponse,
+    TxAfhResponse,
+    TxRecoveryRequest,
+    TxRecoveryResponse,
 )
 from .serial_manager import LOGS_DIR, SerialManager
 
@@ -114,6 +124,93 @@ async def set_tx_standby(req: StandbyModeRequest) -> StandbyModeResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.get("/api/dev/tx-afh", response_model=TxAfhResponse)
+async def get_tx_afh() -> TxAfhResponse:
+    try:
+        return await asyncio.to_thread(serial_manager.get_tx_afh_info)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/dev/tx-recovery", response_model=TxRecoveryResponse)
+async def set_tx_recovery(req: TxRecoveryRequest) -> TxRecoveryResponse:
+    try:
+        reply = await asyncio.to_thread(serial_manager.set_tx_recovery_mode, req.enable)
+        return TxRecoveryResponse(enabled=req.enable, device_reply=reply)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/dev/rx-command", response_model=RxCommandResponse)
+async def send_rx_command(req: RxCommandRequest) -> RxCommandResponse:
+    try:
+        reply = await asyncio.to_thread(serial_manager.send_rx_command, req.command)
+        return RxCommandResponse(command=req.command, sent=True, reply=reply)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/lora/set-recovery-channel", response_model=LoraAckResponse)
+async def lora_set_recovery_channel(req: LoraSetRecChRequest) -> LoraAckResponse:
+    try:
+        ack = await asyncio.to_thread(serial_manager.lora_set_recovery_channel, req.ch)
+        return LoraAckResponse(**ack)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/lora/flash/info", response_model=LoraAckResponse)
+async def lora_flash_info() -> LoraAckResponse:
+    try:
+        ack = await asyncio.to_thread(serial_manager.lora_get_flash_info)
+        return LoraAckResponse(**ack)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/lora/flash/erase", response_model=LoraAckResponse)
+async def lora_flash_erase() -> LoraAckResponse:
+    try:
+        ack = await asyncio.to_thread(serial_manager.lora_erase_flash)
+        return LoraAckResponse(**ack)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/lora/flash/dump/start", response_model=LoraAckResponse)
+async def lora_flash_dump_start(req: LoraDumpStartRequest) -> LoraAckResponse:
+    try:
+        ack = await asyncio.to_thread(serial_manager.lora_start_dump, req.start_chunk)
+        return LoraAckResponse(**ack)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/lora/flash/dump/abort")
+async def lora_flash_dump_abort() -> dict:
+    try:
+        reply = await asyncio.to_thread(serial_manager.lora_abort_dump)
+        return {"status": "ok", "reply": reply}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.get("/api/logs", response_model=list[LogFileInfo])
 async def list_logs() -> list[LogFileInfo]:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -150,3 +247,11 @@ async def telemetry_ws(websocket: WebSocket) -> None:
         serial_manager.unregister_ws(websocket)
     except Exception:
         serial_manager.unregister_ws(websocket)
+
+
+FRONTEND_DIST = Path(
+    os.environ.get("LAWNDART_FRONTEND_DIR")
+    or (Path(__file__).resolve().parent.parent.parent / "frontend" / "dist")
+)
+if FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")

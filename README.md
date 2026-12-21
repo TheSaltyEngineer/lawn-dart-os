@@ -4,11 +4,11 @@
 
 # Lawn Dart OS
 
-**Lawn Dart OS** is a complete rocket flight computer, 915 MHz LoRa ground receiver, and mission-control web dashboard built for the **Seeed XIAO nRF52840 Sense** + **Wio-SX1262**.
+**Lawn Dart OS** is a complete rocket flight computer, 902–928 MHz adaptive frequency-hopping (AFH) LoRa ground receiver, and mission-control web dashboard built for the **Seeed XIAO nRF52840 Sense** + **Wio-SX1262**.
 
-- **Flight Computer (`firmware/flight_tx`)**: Samples the onboard LSM6DS3 6-axis IMU + LiPo battery voltage at **100 Hz**, logs every sample to the onboard **2 MB QSPI flash**, and downsamples to **20 Hz** over **915 MHz LoRa**. Includes automatic low-power **Standby Mode** (with instant motion/launch wake) and a 3-sample median spike filter.
-- **Ground Station Receiver (`firmware/ground_rx`)**: Listens on 915 MHz, validates sync bytes + CRC-16, and streams RSSI/SNR + telemetry as newline-delimited JSON (NDJSON) over USB Serial.
-- **Mission Control (`ground_station/`)**: FastAPI + React/Vite/Tailwind/uPlot dashboard with auto-discovery, 30-second sliding-window IMU charts, Peak-G hold, drift-free 6-DOF quaternion AHRS attitude indicator, Standby Override toggle, and a 100 Hz post-flight QSPI flash dump & CSV viewer.
+- **Flight Computer (`firmware/flight_tx`)**: Samples the onboard LSM6DS3 6-axis IMU + LiPo battery voltage at **100 Hz**, logs every sample to the onboard **2 MB QSPI flash**, and streams live telemetry at **~14.3 Hz (`70 ms` slot)** over **16-channel AFH LoRa** (`903.0–925.5 MHz`, stride-7 hop sequence, automatic `-88 dBm` blacklisting / `-95 dBm` recovery). Includes **Post-Landing Long-Range Recovery Mode** (`SF10 / 125 kHz / 22 dBm`), **Bidirectional Pad/Standby/Recovery Command Windows** (zero in-flight RX overhead), automatic low-power **Standby Mode**, and a 3-sample median spike filter.
+- **Ground Station Receiver (`firmware/ground_rx`)**: Passively tracks the 16-channel AFH hop sequence and automatically probes `SF10 / 125 kHz` Recovery beacons, validates sync bytes + CRC-16, streams RSSI/SNR/channel/mode as NDJSON over USB Serial & BLE UART, and relays uplink commands (best recovery channel selection, remote flash info/erase, and wireless LoRa flash dump) during rocket command windows.
+- **Mission Control (`ground_station/`)**: FastAPI + React/Vite/Tailwind/uPlot dashboard with auto-discovery, **LIVE TELEMETRY** (30s sliding-window IMU charts, Peak-G hold, drift-free 6-DOF quaternion AHRS attitude indicator), **FLASH & LOGS** (100 Hz USB flash dump & CSV viewer), and **DEVELOPER** (16-channel AFH spectrum analyzer, live hop waterfall, bidirectional LoRa controls, and dual-RX Antenna A/B benchmark). Also ships with a self-contained macOS `.app` / `.dmg` packager.
 
 ---
 
@@ -112,19 +112,36 @@ Run the one-time setup script from the repository root:
 
 | Board | LED Pattern | Meaning |
 | --- | --- | --- |
-| **Flight TX (Rocket)** | Dim green pulse (50% power) every **3 s** | Active mode — 100 Hz QSPI logging + 20 Hz LoRa TX |
-| **Flight TX (Rocket)** | Very dim green pulse every **5 s** | **Standby mode** (after 60 s motionless) — 10 dBm beacon every 5 s |
-| **Ground RX** | **Green double-blink** at 1 Hz | Receiving valid CRC-16 LoRa packets |
-| **Ground RX** | **Red blink** at 1 Hz | No packets received in the last 1 second |
+| **Flight TX (Rocket)** | Dim green pulse (50% power) every **3 s** | Active mode — 100 Hz QSPI logging + ~14.3 Hz 16-ch AFH LoRa TX |
+| **Flight TX (Rocket)** | Very dim green pulse every **5 s** | **Standby mode** (after 60 s motionless pre-launch) — 10 dBm beacon every 5 s |
+| **Flight TX (Rocket)** | Ultra-dim green flash during beacon | **Recovery mode** (auto after `>= 3 g` launch + 20 s stillness) — IMU off, QSPI stopped, 22 dBm `SF10/125 kHz` beacon every 5 s (12 s below `3.5 V`) |
+| **Ground RX** | **Green double-blink** at 1 Hz | Receiving valid CRC-16 LoRa packets (AFH, Standby, or Recovery) |
+| **Ground RX** | **Red blink** at 1 Hz | No valid packets within link timeout |
 
 ### Features & Controls
 
-- **Auto-Discovery**: Lawn Dart OS scans `/dev/cu.usbmodem*` and automatically identifies `PONG_GROUND_RX` (live telemetry) and `PONG_FLIGHT_TX` (direct USB flash recovery).
+- **16-Channel Adaptive Frequency Hopping (AFH)**: Uses 16 non-overlapping `250 kHz` channels across `903.0–925.5 MHz` (`1.5 MHz` spacing, stride-7 jumps of `10.5` or `13.5 MHz` per hop). Scans ambient noise between hops, blacklists noisy channels (`>= -88 dBm`), keeps at least 4 active, and reprobes blacklisted channels automatically (`<= -95 dBm` to recover).
+- **Post-Landing Long-Range Recovery Mode**: Detects launch (`>= 3.0 g` sustained for `100 ms`), locks out pad standby, and after `20 s` motionless post-launch flushes & stops QSPI logging, powers down the LSM6DS3 IMU, and dedicates battery power to full-power **`22 dBm` `SF10 / 125 kHz`** recovery beacons (~+11 dB extra link budget). Throttles from `5 s` to `12 s` below `3.50 V`. GPS-ready `RecoveryPacket` caches the last valid coordinates.
+- **Bidirectional LoRa Control (Zero In-Flight Overhead)**: During idle pad windows (every 16 hops when stationary), Standby beacons, and Recovery beacons, `flight_tx` opens a brief RX window so `ground_rx` can send:
+  - **Best Recovery Channel Uplink**: Set any channel `0–15` (or one-click **USE STRONGEST**) as the preferred recovery channel.
+  - **Remote QSPI Flash Info & Erase**: Check record count or erase remotely (safety-locked while in-flight, requires magic byte `0xA5`, uses fast 4 KB sector erase for small logs or chip erase when full).
+  - **Wireless LoRa Flash Dump**: Download 100 Hz flight logs wirelessly over `SF7 / 250 kHz` using Stop-and-Wait ARQ (`6` records / chunk) straight to `ground_station/backend/logs/flight_lora_*.csv`.
+- **Auto-Discovery**: Lawn Dart OS scans `/dev/cu.usbmodem*` and automatically identifies `PONG_GROUND_RX` (live telemetry) and `PONG_FLIGHT_TX` (direct USB flash recovery), plus falls back to BLE UART (`LawnDart-RX`) when USB RX is unplugged.
 - **Standby Override (`AUTO 60s` | `KEEP ON` | `STANDBY`)**: When the Flight TX is connected via USB, use the top-bar toggle to force it to stay active (`KEEP ON`) or enter `STANDBY`. Any launch/motion (`>= 0.35 g` delta or `>= 12 °/s`) automatically wakes it from standby.
-- **Post-Flight 100 Hz Flash Recovery**: Plug the Flight TX into your Mac via USB-C and open the **FLASH & LOGS** tab to:
-  1. Check 2 MB QSPI flash usage and 100 Hz record count.
-  2. Click **Download 100Hz Flight Log (CSV)** to stream the full 100 Hz dataset to `ground_station/backend/logs/flight_full_*.csv` and inspect it in the built-in log viewer.
-  3. Click **Erase Flight Flash** (with confirmation modal) before your next launch.
+- **Mission Control Tabs**:
+  - **LIVE TELEMETRY**: Dual-RX RF health, 6-DOF quaternion AHRS attitude indicator, 30s sliding-window acceleration/G-force (Peak-G hold), and gyro charts.
+  - **FLASH & LOGS**: Plug in Flight TX via USB-C to inspect 2 MB QSPI flash usage, download full 100 Hz CSV logs (`flight_full_*.csv`), view saved logs, and erase flash.
+  - **DEVELOPER**: 16-channel AFH spectrum strength analyzer, live hop trajectory waterfall, per-channel metrics & hop log tables, Bidirectional LoRa Control panel, RX/TX USB diagnostics, and the **Dual Ground Station Antenna A/B Benchmark**.
+
+### Build a Standalone macOS `.dmg`
+
+To package Lawn Dart OS as a self-contained single-server macOS app bundle (FastAPI serves both the built React UI and API/WebSocket on `http://127.0.0.1:8000` via an on-demand `launchd` user agent) and compressed drag-to-Applications installer:
+
+```bash
+./scripts/build_dmg.sh
+```
+
+Output: `dist/Lawn-Dart-OS.dmg`
 
 ---
 
@@ -132,18 +149,23 @@ Run the one-time setup script from the repository root:
 
 ```text
 ├── firmware/
-│   ├── flight_tx/              # Rocket flight computer (100 Hz QSPI + 20 Hz LoRa TX)
-│   └── ground_rx/              # Ground station receiver (915 MHz LoRa -> USB NDJSON)
+│   ├── common/
+│   │   └── afh_protocol.h      # Shared 16-ch AFH, Recovery, Command/ACK & Dump protocol
+│   ├── flight_tx/              # Rocket flight computer (100 Hz QSPI + AFH + Recovery TX)
+│   └── ground_rx/              # Ground receiver (AFH/Recovery follower + LoRa uplink + BLE)
 ├── ground_station/
-│   ├── backend/                # FastAPI + pyserial + WebSocket server + CSV logger
+│   ├── backend/                # FastAPI + pyserial + BLE + WebSocket + static UI server
 │   │   ├── app/
-│   │   └── logs/               # Saved session_*.csv and flight_full_*.csv logs
+│   │   └── logs/               # Saved session_*.csv, flight_full_*.csv, flight_lora_*.csv
 │   └── frontend/               # React + Vite + Tailwind + uPlot Mission Control UI
 ├── images/
-│   └── app_logo.jpeg           # Project logo
+│   ├── AppIcon.icns            # macOS app bundle icon
+│   └── app_icon.png            # README app icon
 ├── scripts/
+│   ├── build_dmg.sh            # Self-contained macOS .app + .dmg packager
+│   ├── flash.sh                # Single-board PlatformIO upload helper
 │   ├── setup.sh                # One-command Python + Node.js setup
-│   └── start.sh                # One-command backend + frontend launcher
+│   └── start.sh                # Dev backend + frontend launcher
 ├── LICENSE                     # MIT License
 └── README.md
 ```

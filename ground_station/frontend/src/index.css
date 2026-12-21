@@ -284,3 +284,117 @@ html.theme-xp main .bg-\[\#070B14\] {
   border: 1px solid rgba(255, 255, 255, 0.65) !important;
   border-radius: 12px !important;
 }
+
+/* 16-column AFH spectrum grid (Tailwind v3 defaults stop at grid-cols-12) */
+.grid-cols-16 {
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+}
+
+/* Light-mode overrides for Developer AFH page */
+html.theme-xp main .bg-slate-900\/60 {
+  background: rgba(15, 23, 42, 0.08) !important;
+}
+
+html.theme-xp main .bg-white\/90 {
+  background: #0f172a !important;
+}
+
+html.theme-xp main .text-purple-300 {
+  color: #6d28d9 !important;
+}
+
+/* Accessible Responsive Tables for Developer AFH Page */
+.afh-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(460px, 70vh);
+  container-type: inline-size;
+}
+
+.afh-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.afh-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: #0e1422;
+}
+
+html.theme-xp .afh-table thead {
+  background: rgba(241, 245, 249, 0.96);
+}
+
+.afh-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: #0b0f19;
+}
+
+html.theme-xp .afh-table tbody th {
+  background: rgba(255, 255, 255, 0.92);
+}
+
+.afh-channels-table {
+  --label-2: "Freq (MHz)";
+  --label-3: "Hop Slot";
+  --label-4: "Status";
+  --label-5: "Hits";
+  --label-6: "Last RSSI";
+  --label-7: "Avg RSSI";
+  --label-8: "Min / Max";
+  --label-9: "Avg SNR";
+  --label-10: "TX Noise";
+}
+
+.afh-hops-table {
+  --label-2: "CH";
+  --label-3: "Freq";
+  --label-4: "Jump";
+  --label-5: "RSSI";
+  --label-6: "SNR";
+  --label-7: "Mask";
+  --label-8: "Mode";
+}
+
+@container (width < 560px) {
+  .afh-table,
+  .afh-table thead,
+  .afh-table tbody,
+  .afh-table tr,
+  .afh-table th,
+  .afh-table td {
+    display: block;
+  }
+
+  .afh-table thead {
+    display: none;
+  }
+
+  .afh-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid rgba(51, 65, 85, 0.7);
+    border-radius: 0.5rem;
+    overflow: hidden;
+  }
+
+  .afh-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.5);
+  }
+
+  .afh-table td:nth-child(2)::before { content: var(--label-2) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(3)::before { content: var(--label-3) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(4)::before { content: var(--label-4) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(5)::before { content: var(--label-5) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(6)::before { content: var(--label-6) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(7)::before { content: var(--label-7) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(8)::before { content: var(--label-8) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(9)::before { content: var(--label-9) ": "; color: #94a3b8; }
+  .afh-table td:nth-child(10)::before { content: var(--label-10) ": "; color: #94a3b8; }
+}

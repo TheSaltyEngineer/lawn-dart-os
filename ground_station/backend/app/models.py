@@ -15,6 +15,20 @@ class TelemetryFrame(BaseModel):
     vbat: float
     rssi: float
     snr: float
+    ch: Optional[int] = None
+    freq: Optional[float] = None
+    mask: Optional[int] = None
+    mode: Optional[str] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    alt_m: Optional[float] = None
+    sats: Optional[int] = None
+    fix_age_s: Optional[int] = None
+    gps_ok: Optional[int] = None
+    low_bat: Optional[int] = None
+    rec_ch: Optional[int] = None
+    armed: Optional[int] = None
+    has_flash: Optional[int] = None
 
 
 class PortInfo(BaseModel):
@@ -67,3 +81,52 @@ class LogFileInfo(BaseModel):
     filename: str
     size_bytes: int
     modified_at: str
+
+
+class TxAfhResponse(BaseModel):
+    ch: int
+    freq: float
+    mask: int
+    active: int
+    hops: int
+    noise_dbm: list[float]
+    raw: str
+
+
+class TxRecoveryRequest(BaseModel):
+    enable: bool
+
+
+class TxRecoveryResponse(BaseModel):
+    enabled: bool
+    device_reply: str
+
+
+class RxCommandRequest(BaseModel):
+    command: Literal["AFH", "RECOVERY", "NORMAL"]
+
+
+class RxCommandResponse(BaseModel):
+    command: str
+    sent: bool
+    reply: Optional[str] = None
+
+
+class LoraSetRecChRequest(BaseModel):
+    ch: int
+
+
+class LoraDumpStartRequest(BaseModel):
+    start_chunk: int = 0
+
+
+class LoraAckResponse(BaseModel):
+    cmd_id: Optional[int] = None
+    cmd_type: Optional[int] = None
+    status: Optional[int] = None
+    rec_ch: Optional[int] = None
+    flash_records: Optional[int] = None
+    flash_used: Optional[int] = None
+    total_chunks: Optional[int] = None
+    error: Optional[str] = None
+    queued_reply: Optional[str] = None

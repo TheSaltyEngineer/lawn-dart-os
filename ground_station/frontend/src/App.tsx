@@ -1,10 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Flame, Gauge, RotateCcw } from "lucide-react";
 import type uPlot from "uplot";
-import { AntennaCompare } from "./components/AntennaCompare";
 import { AttitudeVisualizer } from "./components/AttitudeVisualizer";
+import { DeveloperAfhPage } from "./components/DeveloperAfhPage";
 import { FlashManager } from "./components/FlashManager";
-import { FlightPath3D } from "./components/FlightPath3D";
 import { GridWindow, type GridSpan } from "./components/GridWindow";
 import { RfLinkHealthCard } from "./components/RfLinkHealthCard";
 import {
@@ -14,8 +13,14 @@ import {
 } from "./components/TopStatusBar";
 import { UPlotChart, type SeriesConfig } from "./components/UPlotChart";
 import type {
+  AfhChannelStats,
+  AfhHopEvent,
+  AfhLiveData,
   AntennaCompareData,
   DumpProgress,
+  LoraAckEvent,
+  LoraDumpState,
+  RxAfhStatus,
   RxChannelStats,
   SystemStatus,
   TelemetryFrame,
@@ -23,6 +28,54 @@ import type {
 import { ImuAhrsFilter } from "./utils/imuAhrs";
 
 const SLIDING_WINDOW_SEC = 30.0;
+const AFH_MAX_RECENT_HOPS = 120;
+const AFH_CHANNELS_MHZ = [
+  903.0, 904.5, 906.0, 907.5,
+  909.0, 910.5, 912.0, 913.5,
+  915.0, 916.5, 918.0, 919.5,
+  921.0, 922.5, 924.0, 925.5,
+];
+const AFH_HOP_SEQUENCE = [8, 15, 6, 13, 4, 11, 2, 9, 0, 7, 14, 5, 12, 3, 10, 1];
+
+function countMaskBits(mask: number): number {
+  let count = 0;
+  for (let c = 0; c < 16; c++) {
+    if (mask & (1 << c)) count++;
+  }
+  return count;
+}
+
+function createEmptyAfhChannels(mask = 0xffff): AfhChannelStats[] {
+  return AFH_CHANNELS_MHZ.map((freqMhz, ch) => ({
+    ch,
+    freqMhz,
+    hopOrder: AFH_HOP_SEQUENCE.indexOf(ch),
+    active: (mask & (1 << ch)) !== 0,
+    hits: 0,
+    lastRssi: null,
+    avgRssi: null,
+    minRssi: null,
+    maxRssi: null,
+    lastSnr: null,
+    avgSnr: null,
+    lastSeenMs: null,
+  }));
+}
+
+function createEmptyAfhLiveData(): AfhLiveData {
+  return {
+    channels: createEmptyAfhChannels(0xffff),
+    recentHops: [],
+    currentCh: null,
+    currentFreqMhz: null,
+    currentMask: 0xffff,
+    activeCount: 16,
+    currentMode: "AFH",
+    totalHops: 0,
+    hopRateHz: 0,
+    lastPacketMs: null,
+  };
+}
 
 type GridLayoutMap = Record<string, GridSpan>;
 
@@ -196,6 +249,44 @@ export const App: React.FC = () => {
   const [dumpProgress, setDumpProgress] = useState<DumpProgress | null>(null);
   const [standbyMode, setStandbyMode] = useState<StandbyOverrideMode>("auto");
   const [standbyBusy, setStandbyBusy] = useState(false);
+
+  // Adaptive Frequency Hopping (AFH) live diagnostics state
+  const afhRef = useRef({
+    nextId: 1,
+    currentMask: 0xffff,
+    currentCh: null as number | null,
+    currentFreqMhz: null as number | null,
+    currentMode: "AFH",
+    totalHops: 0,
+    lastPacketMs: null as number | null,
+    hopTimestamps: [] as number[],
+    recentHops: [] as AfhHopEvent[],
+    perCh: AFH_CHANNELS_MHZ.map(() => ({
+      hits: 0,
+      sumRssi: 0,
+      sumSnr: 0,
+      minRssi: Infinity,
+      maxRssi: -Infinity,
+      lastRssi: null as number | null,
+      lastSnr: null as number | null,
+      lastSeenMs: null as number | null,
+    })),
+  });
+  const [afhData, setAfhData] = useState<AfhLiveData>(() =>
+    createEmptyAfhLiveData()
+  );
+  const [rxAfhStatus, setRxAfhStatus] = useState<RxAfhStatus | null>(null);
+  const [lastLoraAck, setLastLoraAck] = useState<LoraAckEvent | null>(null);
+  const [loraDumpState, setLoraDumpState] = useState<LoraDumpState>({
+    active: false,
+    chunkIdx: 0,
+    totalChunks: 0,
+    recordsRead: 0,
+    percent: 0,
+    filename: null,
+    aborted: false,
+    completed: false,
+  });
 
   // Quaternion AHRS state (Mahony PI + Fusion accel gating + stationary gyro-bias rejection)
   const [attitude, setAttitude] = useState<{
@@ -403,6 +494,90 @@ export const App: React.FC = () => {
     setPeakG((prev) => (gMag > prev ? gMag : prev));
     setLatestFrame(frame);
 
+    // Update live AFH diagnostics whenever channel info is present
+    if (typeof frame.ch === "number" && frame.ch >= 0 && frame.ch < 16) {
+      const afh = afhRef.current;
+      const freqMhz =
+        typeof frame.freq === "number"
+          ? frame.freq
+          : AFH_CHANNELS_MHZ[frame.ch];
+      const prevFreq = afh.currentFreqMhz;
+      const jumpMhz =
+        prevFreq !== null ? Math.round((freqMhz - prevFreq) * 10) / 10 : null;
+      const mode = frame.mode === "RECOVERY" ? "RECOVERY" : "AFH";
+      if (typeof frame.mask === "number" && frame.mask > 0) {
+        afh.currentMask = frame.mask & 0xffff;
+      }
+      afh.currentCh = frame.ch;
+      afh.currentFreqMhz = freqMhz;
+      afh.currentMode = mode;
+      afh.totalHops++;
+      afh.lastPacketMs = frame.ts;
+      afh.hopTimestamps.push(nowPerf);
+      while (
+        afh.hopTimestamps.length > 0 &&
+        nowPerf - afh.hopTimestamps[0] > 2000
+      ) {
+        afh.hopTimestamps.shift();
+      }
+
+      const chAcc = afh.perCh[frame.ch];
+      chAcc.hits++;
+      chAcc.sumRssi += frame.rssi;
+      chAcc.sumSnr += frame.snr;
+      chAcc.minRssi = Math.min(chAcc.minRssi, frame.rssi);
+      chAcc.maxRssi = Math.max(chAcc.maxRssi, frame.rssi);
+      chAcc.lastRssi = frame.rssi;
+      chAcc.lastSnr = frame.snr;
+      chAcc.lastSeenMs = frame.ts;
+
+      afh.recentHops.push({
+        id: afh.nextId++,
+        pkt: frame.pkt,
+        tsMs: frame.ts,
+        arrivalPerfMs: nowPerf,
+        ch: frame.ch,
+        freqMhz,
+        jumpMhz,
+        rssi: frame.rssi,
+        snr: frame.snr,
+        mask: typeof frame.mask === "number" ? frame.mask : afh.currentMask,
+        mode,
+      });
+      if (afh.recentHops.length > AFH_MAX_RECENT_HOPS) {
+        afh.recentHops = afh.recentHops.slice(-AFH_MAX_RECENT_HOPS);
+      }
+
+      setAfhData({
+        channels: AFH_CHANNELS_MHZ.map((f, idx) => {
+          const st = afh.perCh[idx];
+          return {
+            ch: idx,
+            freqMhz: f,
+            hopOrder: AFH_HOP_SEQUENCE.indexOf(idx),
+            active: (afh.currentMask & (1 << idx)) !== 0,
+            hits: st.hits,
+            lastRssi: st.lastRssi,
+            avgRssi: st.hits > 0 ? st.sumRssi / st.hits : null,
+            minRssi: st.hits > 0 ? st.minRssi : null,
+            maxRssi: st.hits > 0 ? st.maxRssi : null,
+            lastSnr: st.lastSnr,
+            avgSnr: st.hits > 0 ? st.sumSnr / st.hits : null,
+            lastSeenMs: st.lastSeenMs,
+          };
+        }),
+        recentHops: [...afh.recentHops],
+        currentCh: afh.currentCh,
+        currentFreqMhz: afh.currentFreqMhz,
+        currentMask: afh.currentMask,
+        activeCount: countMaskBits(afh.currentMask),
+        currentMode: afh.currentMode,
+        totalHops: afh.totalHops,
+        hopRateHz: afh.hopTimestamps.length / 2.0,
+        lastPacketMs: afh.lastPacketMs,
+      });
+    }
+
     // Remap IMU axes (IMU -X = Rocket Nose Up/+Z) into right-handed Rocket Body Frame:
     // Rocket +X = IMU +Z, Rocket +Y = IMU +Y, Rocket +Z (Nose) = IMU -X
     const rAx = frame.az;
@@ -559,6 +734,32 @@ export const App: React.FC = () => {
               total_records: msg.total_records,
               percent: msg.percent,
             });
+          } else if (msg.type === "rx_afh" && msg.data) {
+            setRxAfhStatus(msg.data as RxAfhStatus);
+          } else if (msg.type === "lora_ack" && msg.data) {
+            setLastLoraAck(msg.data as LoraAckEvent);
+          } else if (msg.type === "lora_dump_progress") {
+            setLoraDumpState({
+              active: true,
+              chunkIdx: msg.chunk_idx ?? 0,
+              totalChunks: msg.total_chunks ?? 0,
+              recordsRead: msg.records_read ?? 0,
+              percent: msg.percent ?? 0,
+              filename: msg.filename ?? null,
+              aborted: false,
+              completed: false,
+            });
+          } else if (msg.type === "lora_dump_done") {
+            setLoraDumpState((prev) => ({
+              active: false,
+              chunkIdx: msg.chunks ?? prev.chunkIdx,
+              totalChunks: msg.total ?? prev.totalChunks,
+              recordsRead: msg.records_written ?? prev.recordsRead,
+              percent: msg.aborted ? prev.percent : 100,
+              filename: msg.filename ?? prev.filename,
+              aborted: Boolean(msg.aborted),
+              completed: true,
+            }));
           }
         } catch {
           // Ignore malformed JSON frames
@@ -672,6 +873,30 @@ export const App: React.FC = () => {
       roll: 0,
       quat: { w: 1, x: 0, y: 0, z: 0 },
     });
+  };
+
+  const handleResetAfh = () => {
+    const afh = afhRef.current;
+    afh.nextId = 1;
+    afh.currentMask = 0xffff;
+    afh.currentCh = null;
+    afh.currentFreqMhz = null;
+    afh.currentMode = "AFH";
+    afh.totalHops = 0;
+    afh.lastPacketMs = null;
+    afh.hopTimestamps = [];
+    afh.recentHops = [];
+    afh.perCh = AFH_CHANNELS_MHZ.map(() => ({
+      hits: 0,
+      sumRssi: 0,
+      sumSnr: 0,
+      minRssi: Infinity,
+      maxRssi: -Infinity,
+      lastRssi: null,
+      lastSnr: null,
+      lastSeenMs: null,
+    }));
+    setAfhData(createEmptyAfhLiveData());
   };
 
   const handleStandbyModeChange = async (mode: StandbyOverrideMode) => {
@@ -873,16 +1098,21 @@ export const App: React.FC = () => {
               );
             })}
           </div>
-        ) : activeTab === "antenna" ? (
-          <AntennaCompare
+        ) : activeTab === "dev" ? (
+          <DeveloperAfhPage
             status={status}
-            data={antennaData}
+            afhData={afhData}
+            rxAfhStatus={rxAfhStatus}
+            latestRecCh={latestFrame?.rec_ch ?? null}
+            latestArmed={latestFrame?.armed === 1}
+            lastLoraAck={lastLoraAck}
+            loraDumpState={loraDumpState}
+            antennaData={antennaData}
             onSelectRx1={handleSelectRxPort}
             onSelectRx2={handleSelectRx2Port}
-            onReset={handleResetAntennaBenchmark}
+            onResetAntenna={handleResetAntennaBenchmark}
+            onReset={handleResetAfh}
           />
-        ) : activeTab === "path" ? (
-          <FlightPath3D />
         ) : (
           <FlashManager
             txConnected={status.tx_connected}

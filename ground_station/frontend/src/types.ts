@@ -11,6 +11,108 @@ export interface TelemetryFrame {
   vbat: number;
   rssi: number;
   snr: number;
+  ch?: number | null;
+  freq?: number | null;
+  mask?: number | null;
+  mode?: string | null;
+  lat?: number | null;
+  lon?: number | null;
+  alt_m?: number | null;
+  sats?: number | null;
+  fix_age_s?: number | null;
+  gps_ok?: number | null;
+  low_bat?: number | null;
+  rec_ch?: number | null;
+  armed?: number | null;
+  has_flash?: number | null;
+}
+
+export interface LoraAckEvent {
+  cmd_id?: number | null;
+  cmd_type?: number | null;
+  status?: number | null;
+  rec_ch?: number | null;
+  flash_records?: number | null;
+  flash_used?: number | null;
+  total_chunks?: number | null;
+  error?: string | null;
+  queued_reply?: string | null;
+}
+
+export interface LoraDumpState {
+  active: boolean;
+  chunkIdx: number;
+  totalChunks: number;
+  recordsRead: number;
+  percent: number;
+  filename: string | null;
+  aborted: boolean;
+  completed: boolean;
+}
+
+export interface AfhChannelStats {
+  ch: number;
+  freqMhz: number;
+  hopOrder: number;
+  active: boolean;
+  hits: number;
+  lastRssi: number | null;
+  avgRssi: number | null;
+  minRssi: number | null;
+  maxRssi: number | null;
+  lastSnr: number | null;
+  avgSnr: number | null;
+  lastSeenMs: number | null;
+}
+
+export interface AfhHopEvent {
+  id: number;
+  pkt: number;
+  tsMs: number;
+  arrivalPerfMs: number;
+  ch: number;
+  freqMhz: number;
+  jumpMhz: number | null;
+  rssi: number;
+  snr: number;
+  mask: number | null;
+  mode: string;
+}
+
+export interface AfhLiveData {
+  channels: AfhChannelStats[];
+  recentHops: AfhHopEvent[];
+  currentCh: number | null;
+  currentFreqMhz: number | null;
+  currentMask: number;
+  activeCount: number;
+  currentMode: string;
+  totalHops: number;
+  hopRateHz: number;
+  lastPacketMs: number | null;
+}
+
+export interface TxAfhInfo {
+  ch: number;
+  freq: number;
+  mask: number;
+  active: number;
+  hops: number;
+  noise_dbm: number[];
+  raw: string;
+}
+
+export interface RxAfhStatus {
+  state: string;
+  phy: string;
+  ch: number;
+  freq: number;
+  mask: number;
+  active: number;
+  missed: number;
+  hops: number;
+  losses: number;
+  raw: string;
 }
 
 export interface PortInfo {

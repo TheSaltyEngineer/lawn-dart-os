@@ -15,10 +15,19 @@ import serial.tools.list_ports
 from bleak import BleakClient, BleakScanner
 from fastapi import WebSocket
 
-from .models import FlashInfoResponse, PortInfo, StatusResponse, TelemetryFrame
+from .models import (
+    FlashInfoResponse,
+    PortInfo,
+    StatusResponse,
+    TelemetryFrame,
+    TxAfhResponse,
+)
 
 BAUD_RATE = 921600
-LOGS_DIR = Path(__file__).resolve().parent.parent / "logs"
+LOGS_DIR = Path(
+    os.environ.get("LAWNDART_LOGS_DIR")
+    or (Path(__file__).resolve().parent.parent / "logs")
+)
 
 NUS_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 NUS_TX_CHAR_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
@@ -55,6 +64,15 @@ class SerialManager:
         self._ble_connecting: bool = False
 
         self._tx_lock = threading.Lock()
+        self._rx_write_lock = threading.Lock()
+        self._rx_reply_event = threading.Event()
+        self._rx_last_reply: Optional[str] = None
+        self._lora_ack_event = threading.Event()
+        self._lora_last_ack: Optional[dict[str, Any]] = None
+        self._lora_dump_csv_path: Optional[Path] = None
+        self._lora_dump_csv_file: Optional[Any] = None
+        self._lora_dump_csv_writer: Optional[Any] = None
+        self._lora_dump_records: int = 0
         self._scan_lock = threading.Lock()
         self._available_ports: list[PortInfo] = []
 
@@ -214,6 +232,8 @@ class SerialManager:
                 pass
 
     def _on_ble_notify(self, _sender: Any, data: bytearray) -> None:
+        if self._rx_serial and self._rx_serial.is_open:
+            return
         self._ble_rx_buf += data.decode("utf-8", errors="ignore")
         while "\n" in self._ble_rx_buf:
             line, self._ble_rx_buf = self._ble_rx_buf.split("\n", 1)
@@ -495,6 +515,8 @@ class SerialManager:
 
     def _start_rx_reader(self, device: str) -> None:
         self._stop_rx_reader()
+        if self._ble_connected and self._loop and not self._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._disconnect_ble(), self._loop)
         try:
             ser = serial.Serial(device, BAUD_RATE, timeout=0.1)
             ser.dtr = True
@@ -576,7 +598,20 @@ class SerialManager:
                 if not raw:
                     continue
                 line = raw.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                if line.startswith("AFH ") or line.startswith("RECOVERY_HUNT_") or line.startswith("CMD_"):
+                    self._rx_last_reply = line
+                    self._rx_reply_event.set()
+                    if line.startswith("AFH "):
+                        parsed = self._parse_rx_afh(line)
+                        if parsed is not None:
+                            self._broadcast_json({"type": "rx_afh", "data": parsed})
+                    continue
                 if not line.startswith("{"):
+                    continue
+                if '"lora_ack"' in line or '"lora_dump_' in line:
+                    self._process_rx_lora_event(line)
                     continue
                 self._process_rx_line(line)
             except serial.SerialException:
@@ -727,6 +762,211 @@ class SerialManager:
         if mode not in cmd_map:
             raise RuntimeError(f"Unsupported standby mode: {mode}")
         cmd_bytes, expected = cmd_map[mode]
+
+        with self._tx_lock:
+            with serial.Serial(self._tx_port, BAUD_RATE, timeout=1.0, write_timeout=1.0) as ser:
+                ser.dtr = True
+                time.sleep(0.05)
+                ser.reset_input_buffer()
+                ser.write(cmd_bytes)
+                ser.flush()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    line = ser.readline().decode("utf-8", errors="ignore").strip()
+                    if line == expected:
+                        return line
+        raise RuntimeError(f"Timed out waiting for {expected} from Flight TX.")
+
+    # ========================================================================
+    # Developer AFH & Recovery Diagnostics
+    # ========================================================================
+    @staticmethod
+    def _parse_rx_afh(line: str) -> Optional[dict[str, Any]]:
+        match = re.match(
+            r"AFH\s+state=(\S+)\s+phy=(\S+)\s+ch=(\d+)\s+freq=([\d.]+)\s+"
+            r"mask=0x([0-9A-Fa-f]+)\s+active=(\d+)\s+missed=(\d+)\s+"
+            r"hops=(\d+)\s+losses=(\d+)",
+            line,
+        )
+        if not match:
+            return None
+        return {
+            "state": match.group(1),
+            "phy": match.group(2),
+            "ch": int(match.group(3)),
+            "freq": float(match.group(4)),
+            "mask": int(match.group(5), 16),
+            "active": int(match.group(6)),
+            "missed": int(match.group(7)),
+            "hops": int(match.group(8)),
+            "losses": int(match.group(9)),
+            "raw": line,
+        }
+
+    def send_rx_command(self, command: str) -> Optional[str]:
+        if not (self._rx_serial and self._rx_serial.is_open):
+            raise RuntimeError("No Ground RX board connected via USB Serial.")
+        self._rx_last_reply = None
+        self._rx_reply_event.clear()
+        with self._rx_write_lock:
+            self._rx_serial.write(f"{command}\n".encode("ascii"))
+            self._rx_serial.flush()
+        self._rx_reply_event.wait(timeout=1.5)
+        return self._rx_last_reply
+
+    def get_tx_afh_info(self) -> TxAfhResponse:
+        if not self._tx_port:
+            raise RuntimeError("No Flight TX board connected via USB.")
+
+        with self._tx_lock:
+            with serial.Serial(self._tx_port, BAUD_RATE, timeout=1.0, write_timeout=1.0) as ser:
+                ser.dtr = True
+                time.sleep(0.05)
+                ser.reset_input_buffer()
+                ser.write(b"AFH\n")
+                ser.flush()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    line = ser.readline().decode("utf-8", errors="ignore").strip()
+                    match = re.match(
+                        r"AFH\s+ch=(\d+)\s+freq=([\d.]+)\s+mask=0x([0-9A-Fa-f]+)\s+"
+                        r"active=(\d+)\s+hops=(\d+)\s+noise=([-\d.,]+)",
+                        line,
+                    )
+                    if match:
+                        noise_vals = [float(v) for v in match.group(6).split(",") if v]
+                        return TxAfhResponse(
+                            ch=int(match.group(1)),
+                            freq=float(match.group(2)),
+                            mask=int(match.group(3), 16),
+                            active=int(match.group(4)),
+                            hops=int(match.group(5)),
+                            noise_dbm=noise_vals,
+                            raw=line,
+                        )
+        raise RuntimeError("Timed out waiting for AFH response from Flight TX.")
+
+    def _open_lora_dump_csv(self) -> Path:
+        self._close_lora_dump_csv()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = LOGS_DIR / f"flight_lora_{stamp}.csv"
+        f = open(path, "w", newline="", encoding="utf-8")
+        writer = csv.writer(f)
+        writer.writerow(["timestamp_ms", "ax", "ay", "az", "gx", "gy", "gz", "vbat"])
+        self._lora_dump_csv_path = path
+        self._lora_dump_csv_file = f
+        self._lora_dump_csv_writer = writer
+        self._lora_dump_records = 0
+        return path
+
+    def _close_lora_dump_csv(self) -> Optional[str]:
+        name = self._lora_dump_csv_path.name if self._lora_dump_csv_path else None
+        if self._lora_dump_csv_file:
+            try:
+                self._lora_dump_csv_file.flush()
+                self._lora_dump_csv_file.close()
+            except Exception:
+                pass
+        self._lora_dump_csv_file = None
+        self._lora_dump_csv_writer = None
+        self._lora_dump_csv_path = None
+        return name
+
+    def _process_rx_lora_event(self, line: str) -> None:
+        try:
+            payload = json.loads(line)
+        except Exception:
+            return
+        evt_type = payload.get("type")
+        if evt_type == "lora_ack":
+            self._lora_last_ack = payload
+            self._lora_ack_event.set()
+            self._broadcast_json({"type": "lora_ack", "data": payload})
+        elif evt_type == "lora_dump_chunk":
+            if not self._lora_dump_csv_file:
+                self._open_lora_dump_csv()
+            recs = payload.get("recs") or []
+            if self._lora_dump_csv_writer and self._lora_dump_csv_file:
+                for rec in recs:
+                    self._lora_dump_csv_writer.writerow(rec)
+                    self._lora_dump_records += 1
+                self._lora_dump_csv_file.flush()
+            idx = int(payload.get("idx", 0))
+            total = int(payload.get("total", 0))
+            pct = round(((idx + 1) / total * 100.0), 1) if total > 0 else 0.0
+            self._broadcast_json({
+                "type": "lora_dump_progress",
+                "chunk_idx": idx,
+                "total_chunks": total,
+                "records_read": self._lora_dump_records,
+                "percent": pct,
+                "filename": self._lora_dump_csv_path.name if self._lora_dump_csv_path else None,
+            })
+        elif evt_type == "lora_dump_done":
+            filename = self._close_lora_dump_csv()
+            self._broadcast_json({
+                "type": "lora_dump_done",
+                "chunks": payload.get("chunks", 0),
+                "total": payload.get("total", 0),
+                "aborted": bool(payload.get("aborted", False)),
+                "records_written": self._lora_dump_records,
+                "filename": filename,
+            })
+
+    def _send_lora_cmd_and_wait_ack(self, serial_cmd: str, timeout: float = 12.0) -> dict[str, Any]:
+        if not (self._rx_serial and self._rx_serial.is_open):
+            raise RuntimeError("No Ground RX board connected via USB Serial.")
+        self._lora_last_ack = None
+        self._lora_ack_event.clear()
+        self._rx_last_reply = None
+        self._rx_reply_event.clear()
+        with self._rx_write_lock:
+            self._rx_serial.write(f"{serial_cmd}\n".encode("ascii"))
+            self._rx_serial.flush()
+        self._rx_reply_event.wait(timeout=1.5)
+        queued_reply = self._rx_last_reply
+        if not self._lora_ack_event.wait(timeout=timeout):
+            raise RuntimeError(
+                f"Timed out waiting for Rocket ACK over LoRa for '{serial_cmd}'. "
+                "Make sure Rocket is stationary on the pad, in Standby, or in Recovery."
+            )
+        ack = dict(self._lora_last_ack or {})
+        ack["queued_reply"] = queued_reply
+        return ack
+
+    def lora_set_recovery_channel(self, ch: int) -> dict[str, Any]:
+        if ch < 0 or ch > 15:
+            raise RuntimeError("Recovery channel must be between 0 and 15.")
+        return self._send_lora_cmd_and_wait_ack(f"CMD_SET_REC_CH {ch}")
+
+    def lora_get_flash_info(self) -> dict[str, Any]:
+        return self._send_lora_cmd_and_wait_ack("CMD_GET_INFO")
+
+    def lora_erase_flash(self) -> dict[str, Any]:
+        return self._send_lora_cmd_and_wait_ack("CMD_ERASE_FLASH")
+
+    def lora_start_dump(self, start_chunk: int = 0) -> dict[str, Any]:
+        if start_chunk < 0:
+            raise RuntimeError("start_chunk must be >= 0")
+        self._open_lora_dump_csv()
+        try:
+            ack = self._send_lora_cmd_and_wait_ack(f"CMD_DUMP_START {start_chunk}")
+            if ack.get("status") != 0 or int(ack.get("total_chunks") or 0) == 0:
+                self._close_lora_dump_csv()
+            return ack
+        except Exception:
+            self._close_lora_dump_csv()
+            raise
+
+    def lora_abort_dump(self) -> Optional[str]:
+        return self.send_rx_command("CMD_DUMP_ABORT")
+
+    def set_tx_recovery_mode(self, enable: bool) -> str:
+        if not self._tx_port:
+            raise RuntimeError("No Flight TX board connected via USB.")
+
+        cmd_bytes = b"RECOVERY\n" if enable else b"WAKE\n"
+        expected = "RECOVERY_ON" if enable else "STANDBY_OFF"
 
         with self._tx_lock:
             with serial.Serial(self._tx_port, BAUD_RATE, timeout=1.0, write_timeout=1.0) as ser:

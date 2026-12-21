@@ -6,17 +6,16 @@ import {
   Cpu,
   HardDrive,
   Moon,
-  Navigation,
   Radio,
   RefreshCw,
   Rocket,
-  Signal,
   Sun,
+  Terminal,
 } from "lucide-react";
 import type { SystemStatus } from "../types";
 
 export type StandbyOverrideMode = "auto" | "keep_on" | "standby";
-export type DashboardTab = "live" | "antenna" | "path" | "flash";
+export type DashboardTab = "live" | "flash" | "dev";
 
 interface TopStatusBarProps {
   status: SystemStatus;
@@ -102,6 +101,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
             <button
               type="button"
               onClick={() => onTabChange("live")}
+              aria-current={activeTab === "live" ? "page" : undefined}
               className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-xs font-medium transition ${
                 activeTab === "live"
                   ? "bg-cyan-500/15 text-cyan-300"
@@ -113,31 +113,8 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onTabChange("antenna")}
-              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-xs font-medium transition ${
-                activeTab === "antenna"
-                  ? "bg-cyan-500/15 text-cyan-300"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <Signal className="h-3.5 w-3.5" />
-              ANTENNA A/B
-            </button>
-            <button
-              type="button"
-              onClick={() => onTabChange("path")}
-              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-xs font-medium transition ${
-                activeTab === "path"
-                  ? "bg-cyan-500/15 text-cyan-300"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <Navigation className="h-3.5 w-3.5" />
-              3D PATH
-            </button>
-            <button
-              type="button"
               onClick={() => onTabChange("flash")}
+              aria-current={activeTab === "flash" ? "page" : undefined}
               className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-xs font-medium transition ${
                 activeTab === "flash"
                   ? "bg-cyan-500/15 text-cyan-300"
@@ -146,6 +123,19 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
             >
               <HardDrive className="h-3.5 w-3.5" />
               FLASH &amp; LOGS
+            </button>
+            <button
+              type="button"
+              onClick={() => onTabChange("dev")}
+              aria-current={activeTab === "dev" ? "page" : undefined}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-xs font-medium transition ${
+                activeTab === "dev"
+                  ? "bg-cyan-500/15 text-cyan-300"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              DEVELOPER
             </button>
           </nav>
         </div>

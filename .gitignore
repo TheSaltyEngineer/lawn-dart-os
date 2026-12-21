@@ -19,3 +19,6 @@ ground_station/backend/logs/*.csv
 node_modules/
 ground_station/frontend/dist/
 npm-debug.log*
+
+# Packaged macOS app & DMG output
+dist/
