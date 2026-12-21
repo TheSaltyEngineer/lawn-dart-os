@@ -210,13 +210,56 @@ export const App: React.FC = () => {
     rx2_connected: false,
     tx_port: null,
     tx_connected: false,
+    tx_name: null,
     available_ports: [],
     session_log_file: null,
     packet_count: 0,
     packet_loss: 0,
     rx2_packet_count: 0,
     rx2_packet_loss: 0,
+    ground_stations: [],
+    uplink_station_id: null,
+    merged_packet_count: 0,
+    merged_packet_loss: 0,
   });
+
+  interface GsRfBuffer {
+    timesSec: number[];
+    rssi: number[];
+    snr: number[];
+    latestRssi: number | null;
+    latestSnr: number | null;
+    count: number;
+    loss: number;
+  }
+
+  const [gsBuffers, setGsBuffers] = useState<Record<string, GsRfBuffer>>({});
+  const gsBufRef = useRef<
+    Record<
+      string,
+      {
+        t0Ms: number | null;
+        timesSec: number[];
+        rssi: number[];
+        snr: number[];
+      }
+    >
+  >({});
+  const [compareSlotA, setCompareSlotA] = useState<string | null>(null);
+  const [compareSlotB, setCompareSlotB] = useState<string | null>(null);
+  const compareSlotARef = useRef<string | null>(null);
+  const compareSlotBRef = useRef<string | null>(null);
+  const groundStationsRef = useRef<SystemStatus["ground_stations"]>([]);
+
+  useEffect(() => {
+    compareSlotARef.current = compareSlotA;
+  }, [compareSlotA]);
+  useEffect(() => {
+    compareSlotBRef.current = compareSlotB;
+  }, [compareSlotB]);
+  useEffect(() => {
+    groundStationsRef.current = status.ground_stations;
+  }, [status.ground_stations]);
 
   const [buffers, setBuffers] = useState<SlidingBuffers>(EMPTY_BUFFERS);
   const [latestFrame, setLatestFrame] = useState<TelemetryFrame | null>(null);
@@ -250,8 +293,8 @@ export const App: React.FC = () => {
   const [standbyMode, setStandbyMode] = useState<StandbyOverrideMode>("auto");
   const [standbyBusy, setStandbyBusy] = useState(false);
 
-  // Adaptive Frequency Hopping (AFH) live diagnostics state
-  const afhRef = useRef({
+  // Adaptive Frequency Hopping (AFH) live diagnostics state (merged + per-station)
+  const createAfhAcc = () => ({
     nextId: 1,
     currentMask: 0xffff,
     currentCh: null as number | null,
@@ -272,9 +315,103 @@ export const App: React.FC = () => {
       lastSeenMs: null as number | null,
     })),
   });
+
+  type AfhAcc = ReturnType<typeof createAfhAcc>;
+
+  const updateAfhAcc = (
+    afh: AfhAcc,
+    frame: TelemetryFrame,
+    nowPerf: number
+  ): AfhLiveData | null => {
+    if (typeof frame.ch !== "number" || frame.ch < 0 || frame.ch >= 16) {
+      return null;
+    }
+    const freqMhz =
+      typeof frame.freq === "number" ? frame.freq : AFH_CHANNELS_MHZ[frame.ch];
+    const prevFreq = afh.currentFreqMhz;
+    const jumpMhz =
+      prevFreq !== null ? Math.round((freqMhz - prevFreq) * 10) / 10 : null;
+    const mode = frame.mode === "RECOVERY" ? "RECOVERY" : "AFH";
+    if (typeof frame.mask === "number" && frame.mask > 0) {
+      afh.currentMask = frame.mask & 0xffff;
+    }
+    afh.currentCh = frame.ch;
+    afh.currentFreqMhz = freqMhz;
+    afh.currentMode = mode;
+    afh.totalHops++;
+    afh.lastPacketMs = frame.ts;
+    afh.hopTimestamps.push(nowPerf);
+    while (
+      afh.hopTimestamps.length > 0 &&
+      nowPerf - afh.hopTimestamps[0] > 2000
+    ) {
+      afh.hopTimestamps.shift();
+    }
+
+    const chAcc = afh.perCh[frame.ch];
+    chAcc.hits++;
+    chAcc.sumRssi += frame.rssi;
+    chAcc.sumSnr += frame.snr;
+    chAcc.minRssi = Math.min(chAcc.minRssi, frame.rssi);
+    chAcc.maxRssi = Math.max(chAcc.maxRssi, frame.rssi);
+    chAcc.lastRssi = frame.rssi;
+    chAcc.lastSnr = frame.snr;
+    chAcc.lastSeenMs = frame.ts;
+
+    afh.recentHops.push({
+      id: afh.nextId++,
+      pkt: frame.pkt,
+      tsMs: frame.ts,
+      arrivalPerfMs: nowPerf,
+      ch: frame.ch,
+      freqMhz,
+      jumpMhz,
+      rssi: frame.rssi,
+      snr: frame.snr,
+      mask: typeof frame.mask === "number" ? frame.mask : afh.currentMask,
+      mode,
+    });
+    if (afh.recentHops.length > AFH_MAX_RECENT_HOPS) {
+      afh.recentHops = afh.recentHops.slice(-AFH_MAX_RECENT_HOPS);
+    }
+
+    return {
+      channels: AFH_CHANNELS_MHZ.map((f, idx) => {
+        const st = afh.perCh[idx];
+        return {
+          ch: idx,
+          freqMhz: f,
+          hopOrder: AFH_HOP_SEQUENCE.indexOf(idx),
+          active: (afh.currentMask & (1 << idx)) !== 0,
+          hits: st.hits,
+          lastRssi: st.lastRssi,
+          avgRssi: st.hits > 0 ? st.sumRssi / st.hits : null,
+          minRssi: st.hits > 0 ? st.minRssi : null,
+          maxRssi: st.hits > 0 ? st.maxRssi : null,
+          lastSnr: st.lastSnr,
+          avgSnr: st.hits > 0 ? st.sumSnr / st.hits : null,
+          lastSeenMs: st.lastSeenMs,
+        };
+      }),
+      recentHops: [...afh.recentHops],
+      currentCh: afh.currentCh,
+      currentFreqMhz: afh.currentFreqMhz,
+      currentMask: afh.currentMask,
+      activeCount: countMaskBits(afh.currentMask),
+      currentMode: afh.currentMode,
+      totalHops: afh.totalHops,
+      hopRateHz: afh.hopTimestamps.length / 2.0,
+      lastPacketMs: afh.lastPacketMs,
+    };
+  };
+
+  const afhRef = useRef<AfhAcc>(createAfhAcc());
+  const stationAfhRefs = useRef<Record<string, AfhAcc>>({});
   const [afhData, setAfhData] = useState<AfhLiveData>(() =>
     createEmptyAfhLiveData()
   );
+  const [stationAfhMap, setStationAfhMap] = useState<Record<string, AfhLiveData>>({});
+  const [rxAfhStatuses, setRxAfhStatuses] = useState<Record<string, RxAfhStatus>>({});
   const [rxAfhStatus, setRxAfhStatus] = useState<RxAfhStatus | null>(null);
   const [lastLoraAck, setLastLoraAck] = useState<LoraAckEvent | null>(null);
   const [loraDumpState, setLoraDumpState] = useState<LoraDumpState>({
@@ -494,88 +631,10 @@ export const App: React.FC = () => {
     setPeakG((prev) => (gMag > prev ? gMag : prev));
     setLatestFrame(frame);
 
-    // Update live AFH diagnostics whenever channel info is present
-    if (typeof frame.ch === "number" && frame.ch >= 0 && frame.ch < 16) {
-      const afh = afhRef.current;
-      const freqMhz =
-        typeof frame.freq === "number"
-          ? frame.freq
-          : AFH_CHANNELS_MHZ[frame.ch];
-      const prevFreq = afh.currentFreqMhz;
-      const jumpMhz =
-        prevFreq !== null ? Math.round((freqMhz - prevFreq) * 10) / 10 : null;
-      const mode = frame.mode === "RECOVERY" ? "RECOVERY" : "AFH";
-      if (typeof frame.mask === "number" && frame.mask > 0) {
-        afh.currentMask = frame.mask & 0xffff;
-      }
-      afh.currentCh = frame.ch;
-      afh.currentFreqMhz = freqMhz;
-      afh.currentMode = mode;
-      afh.totalHops++;
-      afh.lastPacketMs = frame.ts;
-      afh.hopTimestamps.push(nowPerf);
-      while (
-        afh.hopTimestamps.length > 0 &&
-        nowPerf - afh.hopTimestamps[0] > 2000
-      ) {
-        afh.hopTimestamps.shift();
-      }
-
-      const chAcc = afh.perCh[frame.ch];
-      chAcc.hits++;
-      chAcc.sumRssi += frame.rssi;
-      chAcc.sumSnr += frame.snr;
-      chAcc.minRssi = Math.min(chAcc.minRssi, frame.rssi);
-      chAcc.maxRssi = Math.max(chAcc.maxRssi, frame.rssi);
-      chAcc.lastRssi = frame.rssi;
-      chAcc.lastSnr = frame.snr;
-      chAcc.lastSeenMs = frame.ts;
-
-      afh.recentHops.push({
-        id: afh.nextId++,
-        pkt: frame.pkt,
-        tsMs: frame.ts,
-        arrivalPerfMs: nowPerf,
-        ch: frame.ch,
-        freqMhz,
-        jumpMhz,
-        rssi: frame.rssi,
-        snr: frame.snr,
-        mask: typeof frame.mask === "number" ? frame.mask : afh.currentMask,
-        mode,
-      });
-      if (afh.recentHops.length > AFH_MAX_RECENT_HOPS) {
-        afh.recentHops = afh.recentHops.slice(-AFH_MAX_RECENT_HOPS);
-      }
-
-      setAfhData({
-        channels: AFH_CHANNELS_MHZ.map((f, idx) => {
-          const st = afh.perCh[idx];
-          return {
-            ch: idx,
-            freqMhz: f,
-            hopOrder: AFH_HOP_SEQUENCE.indexOf(idx),
-            active: (afh.currentMask & (1 << idx)) !== 0,
-            hits: st.hits,
-            lastRssi: st.lastRssi,
-            avgRssi: st.hits > 0 ? st.sumRssi / st.hits : null,
-            minRssi: st.hits > 0 ? st.minRssi : null,
-            maxRssi: st.hits > 0 ? st.maxRssi : null,
-            lastSnr: st.lastSnr,
-            avgSnr: st.hits > 0 ? st.sumSnr / st.hits : null,
-            lastSeenMs: st.lastSeenMs,
-          };
-        }),
-        recentHops: [...afh.recentHops],
-        currentCh: afh.currentCh,
-        currentFreqMhz: afh.currentFreqMhz,
-        currentMask: afh.currentMask,
-        activeCount: countMaskBits(afh.currentMask),
-        currentMode: afh.currentMode,
-        totalHops: afh.totalHops,
-        hopRateHz: afh.hopTimestamps.length / 2.0,
-        lastPacketMs: afh.lastPacketMs,
-      });
+    // Update live merged AFH diagnostics whenever channel info is present
+    const nextAfh = updateAfhAcc(afhRef.current, frame, nowPerf);
+    if (nextAfh) {
+      setAfhData(nextAfh);
     }
 
     // Remap IMU axes (IMU -X = Rocket Nose Up/+Z) into right-handed Rocket Body Frame:
@@ -678,25 +737,124 @@ export const App: React.FC = () => {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === "status" && msg.data) {
-            setStatus(msg.data);
+            const nextStatus = msg.data as SystemStatus;
+            setStatus(nextStatus);
+            if (Array.isArray(nextStatus.ground_stations)) {
+              const afhSeed: Record<string, RxAfhStatus> = {};
+              for (const gs of nextStatus.ground_stations) {
+                if (gs.afh_status) {
+                  afhSeed[gs.station_id] = gs.afh_status;
+                }
+              }
+              if (Object.keys(afhSeed).length > 0) {
+                setRxAfhStatuses((prev) => ({ ...prev, ...afhSeed }));
+              }
+            }
+          } else if (msg.type === "gs_telem" && msg.data) {
+            const sid = String(msg.station_id ?? msg.data.gs ?? "GS-1");
+            const frame = msg.data as TelemetryFrame;
+            const pktCount = msg.stats?.packet_count ?? 0;
+            const pktLoss = msg.stats?.packet_loss ?? 0;
+            const nowPerf = performance.now();
+
+            // Update per-station AFH stats
+            if (!stationAfhRefs.current[sid]) {
+              stationAfhRefs.current[sid] = createAfhAcc();
+            }
+            const nextStationAfh = updateAfhAcc(
+              stationAfhRefs.current[sid],
+              frame,
+              nowPerf
+            );
+            if (nextStationAfh) {
+              setStationAfhMap((prev) => ({ ...prev, [sid]: nextStationAfh }));
+            }
+
+            // Update per-station RF sliding window buffers
+            if (!gsBufRef.current[sid]) {
+              gsBufRef.current[sid] = {
+                t0Ms: null,
+                timesSec: [],
+                rssi: [],
+                snr: [],
+              };
+            }
+            const gb = gsBufRef.current[sid];
+            if (gb.t0Ms === null || frame.ts < gb.t0Ms) gb.t0Ms = frame.ts;
+            const gt = (frame.ts - gb.t0Ms) / 1000.0;
+            gb.timesSec.push(gt);
+            gb.rssi.push(frame.rssi);
+            gb.snr.push(frame.snr);
+            const gCut = gt - SLIDING_WINDOW_SEC;
+            let gTrim = 0;
+            while (gTrim < gb.timesSec.length && gb.timesSec[gTrim] < gCut) {
+              gTrim++;
+            }
+            if (gTrim > 0) {
+              gb.timesSec = gb.timesSec.slice(gTrim);
+              gb.rssi = gb.rssi.slice(gTrim);
+              gb.snr = gb.snr.slice(gTrim);
+            }
+            setGsBuffers((prev) => ({
+              ...prev,
+              [sid]: {
+                timesSec: [...gb.timesSec],
+                rssi: [...gb.rssi],
+                snr: [...gb.snr],
+                latestRssi: frame.rssi,
+                latestSnr: frame.snr,
+                count: pktCount,
+                loss: pktLoss,
+              },
+            }));
+
+            // Feed selected AntennaCompare slots
+            const stations = groundStationsRef.current;
+            const effA =
+              compareSlotARef.current ?? stations[0]?.station_id ?? null;
+            const effB =
+              compareSlotBRef.current ?? stations[1]?.station_id ?? null;
+            if (effA && sid === effA) {
+              recordAntennaPacket("A", frame, pktLoss);
+            } else if (effB && sid === effB) {
+              recordAntennaPacket("B", frame, pktLoss);
+            }
+
+            // Update live station counts in status
+            setStatus((prev) => ({
+              ...prev,
+              ground_stations: prev.ground_stations.map((gs) =>
+                gs.station_id === sid
+                  ? {
+                      ...gs,
+                      packet_count: pktCount,
+                      packet_loss: pktLoss,
+                      latest_rssi: frame.rssi,
+                      latest_snr: frame.snr,
+                      latest_ch: frame.ch ?? gs.latest_ch,
+                      latest_freq: frame.freq ?? gs.latest_freq,
+                      latest_mode: frame.mode ?? gs.latest_mode,
+                    }
+                  : gs
+              ),
+              ...(stations[0]?.station_id === sid
+                ? { packet_count: pktCount, packet_loss: pktLoss }
+                : {}),
+              ...(stations[1]?.station_id === sid
+                ? { rx2_packet_count: pktCount, rx2_packet_loss: pktLoss }
+                : {}),
+            }));
           } else if (msg.type === "telem" && msg.data) {
             handleTelemetry(msg.data as TelemetryFrame);
-            recordAntennaPacket(
-              "A",
-              msg.data as TelemetryFrame,
-              msg.stats?.packet_loss ?? 0
-            );
             if (msg.stats) {
               setStatus((prev) => ({
                 ...prev,
-                packet_count: msg.stats.packet_count,
-                packet_loss: msg.stats.packet_loss,
+                merged_packet_count: msg.stats.packet_count,
+                merged_packet_loss: msg.stats.packet_loss,
               }));
             }
           } else if (msg.type === "telem_rx2" && msg.data) {
             const f2 = msg.data as TelemetryFrame;
-            recordAntennaPacket("B", f2, msg.stats?.packet_loss ?? 0);
-
             const b2 = rx2BufRef.current;
             if (b2.t0Ms === null || f2.ts < b2.t0Ms) b2.t0Ms = f2.ts;
             const t2 = (f2.ts - b2.t0Ms) / 1000.0;
@@ -720,14 +878,6 @@ export const App: React.FC = () => {
               latestRssi: f2.rssi,
               latestSnr: f2.snr,
             });
-
-            if (msg.stats) {
-              setStatus((prev) => ({
-                ...prev,
-                rx2_packet_count: msg.stats.packet_count,
-                rx2_packet_loss: msg.stats.packet_loss,
-              }));
-            }
           } else if (msg.type === "dump_progress") {
             setDumpProgress({
               records_read: msg.records_read,
@@ -735,7 +885,10 @@ export const App: React.FC = () => {
               percent: msg.percent,
             });
           } else if (msg.type === "rx_afh" && msg.data) {
-            setRxAfhStatus(msg.data as RxAfhStatus);
+            const parsed = msg.data as RxAfhStatus;
+            const sid = String(msg.station_id ?? parsed.name ?? "GS-1");
+            setRxAfhStatus(parsed);
+            setRxAfhStatuses((prev) => ({ ...prev, [sid]: parsed }));
           } else if (msg.type === "lora_ack" && msg.data) {
             setLastLoraAck(msg.data as LoraAckEvent);
           } else if (msg.type === "lora_dump_progress") {
@@ -811,6 +964,17 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSelectUplinkStation = async (stationId: string | null) => {
+    const res = await fetch("/api/ports/gs/uplink", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ station_id: stationId }),
+    });
+    if (res.ok) {
+      setStatus(await res.json());
+    }
+  };
+
   const handleResetAntennaBenchmark = () => {
     const st = antennaRef.current;
     st.t0Perf = performance.now();
@@ -876,27 +1040,10 @@ export const App: React.FC = () => {
   };
 
   const handleResetAfh = () => {
-    const afh = afhRef.current;
-    afh.nextId = 1;
-    afh.currentMask = 0xffff;
-    afh.currentCh = null;
-    afh.currentFreqMhz = null;
-    afh.currentMode = "AFH";
-    afh.totalHops = 0;
-    afh.lastPacketMs = null;
-    afh.hopTimestamps = [];
-    afh.recentHops = [];
-    afh.perCh = AFH_CHANNELS_MHZ.map(() => ({
-      hits: 0,
-      sumRssi: 0,
-      sumSnr: 0,
-      minRssi: Infinity,
-      maxRssi: -Infinity,
-      lastRssi: null,
-      lastSnr: null,
-      lastSeenMs: null,
-    }));
+    afhRef.current = createAfhAcc();
+    stationAfhRefs.current = {};
     setAfhData(createEmptyAfhLiveData());
+    setStationAfhMap({});
   };
 
   const handleStandbyModeChange = async (mode: StandbyOverrideMode) => {
@@ -981,32 +1128,55 @@ export const App: React.FC = () => {
             {gridOrder.map((winId) => {
               let content: React.ReactNode = null;
               if (winId === "rf1") {
+                const gs1 = status.ground_stations[0];
+                const b1 = gs1 ? gsBuffers[gs1.station_id] : undefined;
                 content = (
                   <RfLinkHealthCard
-                    title="RF Link — RX 1 (Antenna A)"
-                    portLabel={status.rx_port}
-                    timesSec={buffers.timesSec}
-                    rssiHistory={buffers.rssi}
-                    snrHistory={buffers.snr}
-                    latestRssi={latestFrame?.rssi ?? null}
-                    latestSnr={latestFrame?.snr ?? null}
-                    packetCount={status.packet_count}
-                    sessionLogFile={status.session_log_file}
+                    title={
+                      gs1
+                        ? `RF Link — ${gs1.name}`
+                        : "RF Link — GS-1 (Waiting)"
+                    }
+                    portLabel={gs1?.device ?? status.rx_port}
+                    timesSec={b1?.timesSec ?? buffers.timesSec}
+                    rssiHistory={b1?.rssi ?? buffers.rssi}
+                    snrHistory={b1?.snr ?? buffers.snr}
+                    latestRssi={
+                      b1?.latestRssi ?? gs1?.latest_rssi ?? latestFrame?.rssi ?? null
+                    }
+                    latestSnr={
+                      b1?.latestSnr ?? gs1?.latest_snr ?? latestFrame?.snr ?? null
+                    }
+                    packetCount={b1?.count ?? gs1?.packet_count ?? status.packet_count}
+                    sessionLogFile={gs1?.session_log_file ?? status.session_log_file}
                   />
                 );
               } else if (winId === "rf2") {
+                const gs2 = status.ground_stations[1];
+                const b2 = gs2 ? gsBuffers[gs2.station_id] : undefined;
                 content = (
                   <RfLinkHealthCard
-                    title="RF Link — RX 2 (Antenna B)"
-                    portLabel={status.rx2_port}
-                    timesSec={rx2Buffers.timesSec}
-                    rssiHistory={rx2Buffers.rssi}
-                    snrHistory={rx2Buffers.snr}
-                    latestRssi={rx2Buffers.latestRssi}
-                    latestSnr={rx2Buffers.latestSnr}
-                    packetCount={status.rx2_packet_count}
+                    title={
+                      gs2
+                        ? `RF Link — ${gs2.name}`
+                        : "RF Link — GS-2 (Waiting)"
+                    }
+                    portLabel={gs2?.device ?? status.rx2_port}
+                    timesSec={b2?.timesSec ?? rx2Buffers.timesSec}
+                    rssiHistory={b2?.rssi ?? rx2Buffers.rssi}
+                    snrHistory={b2?.snr ?? rx2Buffers.snr}
+                    latestRssi={
+                      b2?.latestRssi ?? gs2?.latest_rssi ?? rx2Buffers.latestRssi
+                    }
+                    latestSnr={
+                      b2?.latestSnr ?? gs2?.latest_snr ?? rx2Buffers.latestSnr
+                    }
+                    packetCount={
+                      b2?.count ?? gs2?.packet_count ?? status.rx2_packet_count
+                    }
                     sessionLogFile={
-                      status.rx2_connected ? "session_rx2_*.csv" : null
+                      gs2?.session_log_file ??
+                      (status.rx2_connected ? "session_GS-2_*.csv" : null)
                     }
                   />
                 );
@@ -1097,17 +1267,58 @@ export const App: React.FC = () => {
                 </GridWindow>
               );
             })}
+            {status.ground_stations.slice(2).map((gs) => {
+              const gb = gsBuffers[gs.station_id];
+              return (
+                <GridWindow
+                  key={`extra-${gs.station_id}`}
+                  id={`rf-${gs.station_id}`}
+                  span={{ cols: 2, rows: 1 }}
+                  onSpanChange={() => {}}
+                  onReorder={() => {}}
+                >
+                  <RfLinkHealthCard
+                    title={`RF Link — ${gs.name}`}
+                    portLabel={gs.device}
+                    timesSec={gb?.timesSec ?? []}
+                    rssiHistory={gb?.rssi ?? []}
+                    snrHistory={gb?.snr ?? []}
+                    latestRssi={gb?.latestRssi ?? gs.latest_rssi}
+                    latestSnr={gb?.latestSnr ?? gs.latest_snr}
+                    packetCount={gb?.count ?? gs.packet_count}
+                    sessionLogFile={gs.session_log_file}
+                  />
+                </GridWindow>
+              );
+            })}
           </div>
         ) : activeTab === "dev" ? (
           <DeveloperAfhPage
             status={status}
             afhData={afhData}
+            stationAfhMap={stationAfhMap}
             rxAfhStatus={rxAfhStatus}
+            rxAfhStatuses={rxAfhStatuses}
             latestRecCh={latestFrame?.rec_ch ?? null}
             latestArmed={latestFrame?.armed === 1}
             lastLoraAck={lastLoraAck}
             loraDumpState={loraDumpState}
             antennaData={antennaData}
+            compareSlotA={
+              compareSlotA ?? status.ground_stations[0]?.station_id ?? null
+            }
+            compareSlotB={
+              compareSlotB ?? status.ground_stations[1]?.station_id ?? null
+            }
+            onSelectCompareA={(sid) => {
+              setCompareSlotA(sid);
+              handleResetAntennaBenchmark();
+            }}
+            onSelectCompareB={(sid) => {
+              setCompareSlotB(sid);
+              handleResetAntennaBenchmark();
+            }}
+            onSelectUplink={handleSelectUplinkStation}
             onSelectRx1={handleSelectRxPort}
             onSelectRx2={handleSelectRx2Port}
             onResetAntenna={handleResetAntennaBenchmark}

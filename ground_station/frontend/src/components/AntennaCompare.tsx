@@ -7,6 +7,10 @@ import { UPlotChart, type SeriesConfig } from "./UPlotChart";
 interface AntennaCompareProps {
   status: SystemStatus;
   data: AntennaCompareData;
+  compareSlotA: string | null;
+  compareSlotB: string | null;
+  onSelectCompareA: (stationId: string | null) => void;
+  onSelectCompareB: (stationId: string | null) => void;
   onSelectRx1: (device: string | null) => void;
   onSelectRx2: (device: string | null) => void;
   onReset: () => void;
@@ -15,12 +19,22 @@ interface AntennaCompareProps {
 export const AntennaCompare: React.FC<AntennaCompareProps> = ({
   status,
   data,
-  onSelectRx1,
-  onSelectRx2,
+  compareSlotA,
+  compareSlotB,
+  onSelectCompareA,
+  onSelectCompareB,
   onReset,
 }) => {
-  const [labelA, setLabelA] = useState("Antenna A (RX 1)");
-  const [labelB, setLabelB] = useState("Antenna B (RX 2)");
+  const defaultNameA =
+    status.ground_stations.find((g) => g.station_id === compareSlotA)?.name ??
+    status.ground_stations[0]?.name ??
+    "GS-1";
+  const defaultNameB =
+    status.ground_stations.find((g) => g.station_id === compareSlotB)?.name ??
+    status.ground_stations[1]?.name ??
+    "GS-2";
+  const [labelA, setLabelA] = useState(defaultNameA);
+  const [labelB, setLabelB] = useState(defaultNameB);
 
   const rssiSeries: SeriesConfig[] = useMemo(
     () => [
@@ -158,20 +172,17 @@ export const AntennaCompare: React.FC<AntennaCompareProps> = ({
             </div>
 
             <select
-              aria-label="Antenna A Serial Port"
-              value={status.rx_port ?? ""}
+              aria-label="Antenna A Ground Station"
+              value={compareSlotA ?? ""}
               onChange={(e) =>
-                onSelectRx1(e.target.value === "" ? null : e.target.value)
+                onSelectCompareA(e.target.value === "" ? null : e.target.value)
               }
               className="rounded border border-slate-800 bg-[#0B0F19] px-2 py-1 font-mono text-xs text-slate-200 focus:outline-none"
             >
-              <option value="">None / Auto</option>
-              {status.rx_port?.startsWith("BLE:") && (
-                <option value={status.rx_port}>{status.rx_port}</option>
-              )}
-              {status.available_ports.map((p) => (
-                <option key={p.device} value={p.device}>
-                  {p.device.replace("/dev/", "")} ({p.role})
+              <option value="">Auto (1st GS)</option>
+              {status.ground_stations.map((gs) => (
+                <option key={gs.station_id} value={gs.station_id}>
+                  {gs.name} ({gs.device.replace("/dev/", "")})
                 </option>
               ))}
             </select>
@@ -250,17 +261,17 @@ export const AntennaCompare: React.FC<AntennaCompareProps> = ({
             </div>
 
             <select
-              aria-label="Antenna B Serial Port"
-              value={status.rx2_port ?? ""}
+              aria-label="Antenna B Ground Station"
+              value={compareSlotB ?? ""}
               onChange={(e) =>
-                onSelectRx2(e.target.value === "" ? null : e.target.value)
+                onSelectCompareB(e.target.value === "" ? null : e.target.value)
               }
               className="rounded border border-slate-800 bg-[#0B0F19] px-2 py-1 font-mono text-xs text-slate-200 focus:outline-none"
             >
-              <option value="">None / Auto</option>
-              {status.available_ports.map((p) => (
-                <option key={p.device} value={p.device}>
-                  {p.device.replace("/dev/", "")} ({p.role})
+              <option value="">Auto (2nd GS)</option>
+              {status.ground_stations.map((gs) => (
+                <option key={gs.station_id} value={gs.station_id}>
+                  {gs.name} ({gs.device.replace("/dev/", "")})
                 </option>
               ))}
             </select>

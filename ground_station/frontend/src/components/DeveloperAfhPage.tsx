@@ -26,12 +26,19 @@ import { AntennaCompare } from "./AntennaCompare";
 interface DeveloperAfhPageProps {
   status: SystemStatus;
   afhData: AfhLiveData;
+  stationAfhMap: Record<string, AfhLiveData>;
   rxAfhStatus: RxAfhStatus | null;
+  rxAfhStatuses: Record<string, RxAfhStatus>;
   latestRecCh: number | null;
   latestArmed: boolean;
   lastLoraAck: LoraAckEvent | null;
   loraDumpState: LoraDumpState;
   antennaData: AntennaCompareData;
+  compareSlotA: string | null;
+  compareSlotB: string | null;
+  onSelectCompareA: (stationId: string | null) => void;
+  onSelectCompareB: (stationId: string | null) => void;
+  onSelectUplink: (stationId: string | null) => void;
   onSelectRx1: (device: string | null) => void;
   onSelectRx2: (device: string | null) => void;
   onResetAntenna: () => void;
@@ -41,7 +48,6 @@ interface DeveloperAfhPageProps {
 const RSSI_MIN_DBM = -130;
 const RSSI_MAX_DBM = -20;
 const BLACKLIST_THRESHOLD_DBM = -88;
-const WATERFALL_LIMIT = 60;
 
 function rssiToPercent(rssi: number): number {
   const clamped = Math.max(RSSI_MIN_DBM, Math.min(RSSI_MAX_DBM, rssi));
@@ -51,40 +57,34 @@ function rssiToPercent(rssi: number): number {
 function rssiTierColor(rssi: number | null): {
   bar: string;
   text: string;
-  hex: string;
 } {
   if (rssi === null) {
     return {
       bar: "bg-slate-700/50",
       text: "text-slate-400",
-      hex: "#64748b",
     };
   }
   if (rssi >= -65) {
     return {
       bar: "bg-emerald-500",
       text: "text-emerald-400",
-      hex: "#10b981",
     };
   }
   if (rssi >= -85) {
     return {
       bar: "bg-cyan-500",
       text: "text-cyan-400",
-      hex: "#06b6d4",
     };
   }
   if (rssi >= -100) {
     return {
       bar: "bg-amber-500",
       text: "text-amber-400",
-      hex: "#f59e0b",
     };
   }
   return {
     bar: "bg-rose-500",
     text: "text-rose-400",
-    hex: "#f43f5e",
   };
 }
 
@@ -95,12 +95,19 @@ function formatHexMask(mask: number): string {
 export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
   status,
   afhData,
+  stationAfhMap,
   rxAfhStatus,
+  rxAfhStatuses,
   latestRecCh,
   latestArmed,
   lastLoraAck,
   loraDumpState,
   antennaData,
+  compareSlotA,
+  compareSlotB,
+  onSelectCompareA,
+  onSelectCompareB,
+  onSelectUplink,
   onSelectRx1,
   onSelectRx2,
   onResetAntenna,
@@ -113,19 +120,30 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
   const [paused, setPaused] = useState(false);
   const [selectedRecCh, setSelectedRecCh] = useState<number>(8);
   const [confirmErase, setConfirmErase] = useState(false);
+  const [afhScope, setAfhScope] = useState<string>("ALL");
 
-  const rxUsbConnected =
-    status.rx_connected &&
-    Boolean(status.rx_port) &&
-    !status.rx_port?.startsWith("BLE:");
+  const usbStations = useMemo(
+    () =>
+      status.ground_stations.filter(
+        (g) => g.transport === "usb" && g.connected
+      ),
+    [status.ground_stations]
+  );
 
-  // Snapshot frozen view when paused so user can inspect waterfall & table rows
+  const rxUsbConnected = usbStations.length > 0;
+
+  const activeSourceAfh: AfhLiveData = useMemo(() => {
+    if (afhScope === "ALL") return afhData;
+    return stationAfhMap[afhScope] ?? afhData;
+  }, [afhScope, afhData, stationAfhMap]);
+
+  // Snapshot frozen view when paused so user can inspect spectrum bars & KPIs
   const [frozenData, setFrozenData] = useState<AfhLiveData | null>(null);
-  const viewData = paused && frozenData ? frozenData : afhData;
+  const viewData = paused && frozenData ? frozenData : activeSourceAfh;
 
   const togglePause = () => {
     if (!paused) {
-      setFrozenData(afhData);
+      setFrozenData(activeSourceAfh);
       setPaused(true);
     } else {
       setPaused(false);
@@ -151,22 +169,28 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
     return worst;
   }, [viewData.channels]);
 
-  const handleRxCommand = async (command: "AFH" | "RECOVERY" | "NORMAL") => {
-    setBusyAction(`rx_${command}`);
+  const handleRxCommand = async (
+    command: "AFH" | "RECOVERY" | "NORMAL",
+    stationId: string | null = "ALL"
+  ) => {
+    const key = `rx_${command}_${stationId ?? "ALL"}`;
+    setBusyAction(key);
     setDevError(null);
     setDevMessage(null);
     try {
       const res = await fetch("/api/dev/rx-command", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command }),
+        body: JSON.stringify({ command, station_id: stationId }),
       });
       const body = await res.json();
       if (!res.ok) {
         throw new Error(body.detail || `RX command ${command} failed`);
       }
       setDevMessage(
-        body.reply ? `RX reply: ${body.reply}` : `Sent ${command} to Ground RX.`
+        body.reply
+          ? `RX reply (${stationId ?? "ALL"}): ${body.reply}`
+          : `Sent ${command} to ${stationId ?? "ALL"}.`
       );
     } catch (err) {
       setDevError(err instanceof Error ? err.message : String(err));
@@ -242,6 +266,39 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
     return parts.join(" · ");
   };
 
+  const handleScanAndSyncGsMask = async () => {
+    setBusyAction("gs_noise_sync");
+    setDevError(null);
+    setDevMessage(null);
+    try {
+      const scanRes = await fetch("/api/dev/gs-noise", { method: "POST" });
+      const scanBody = await scanRes.json();
+      if (!scanRes.ok) {
+        throw new Error(scanBody.detail || "Ground noise scan failed");
+      }
+      const mask: number = scanBody.combined_mask;
+      const syncRes = await fetch("/api/lora/set-gs-mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mask,
+          station_id: status.uplink_station_id ?? undefined,
+        }),
+      });
+      const syncBody = await syncRes.json();
+      if (!syncRes.ok) {
+        throw new Error(syncBody.detail || "Failed to sync ground mask to TX");
+      }
+      setDevMessage(
+        `Synced combined GS mask ${formatHexMask(mask)} (${Object.keys(scanBody.stations || {}).join(", ")}) -> ${formatAckSummary(syncBody)}`
+      );
+    } catch (err) {
+      setDevError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleSetRecoveryCh = async (ch: number) => {
     setBusyAction("lora_rec_ch");
     setDevError(null);
@@ -250,7 +307,10 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
       const res = await fetch("/api/lora/set-recovery-channel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ch }),
+        body: JSON.stringify({
+          ch,
+          station_id: status.uplink_station_id ?? undefined,
+        }),
       });
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || "Failed to set recovery channel");
@@ -268,7 +328,13 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
     setDevError(null);
     setDevMessage(null);
     try {
-      const res = await fetch("/api/lora/flash/info", { method: "POST" });
+      const res = await fetch("/api/lora/flash/info", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          station_id: status.uplink_station_id ?? undefined,
+        }),
+      });
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || "Failed to query remote flash");
       setDevMessage(`LoRa Flash Info: ${formatAckSummary(body)}`);
@@ -290,7 +356,13 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
     setDevError(null);
     setDevMessage(null);
     try {
-      const res = await fetch("/api/lora/flash/erase", { method: "POST" });
+      const res = await fetch("/api/lora/flash/erase", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          station_id: status.uplink_station_id ?? undefined,
+        }),
+      });
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || "Failed to erase remote flash");
       setDevMessage(`LoRa Flash Erase: ${formatAckSummary(body)}`);
@@ -309,7 +381,10 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
       const res = await fetch("/api/lora/flash/dump/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ start_chunk: 0 }),
+        body: JSON.stringify({
+          start_chunk: 0,
+          station_id: status.uplink_station_id ?? undefined,
+        }),
       });
       const body = await res.json();
       if (!res.ok) throw new Error(body.detail || "Failed to start LoRa dump");
@@ -324,39 +399,20 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
   const handleLoraDumpAbort = async () => {
     setBusyAction("lora_abort");
     try {
-      await fetch("/api/lora/flash/dump/abort", { method: "POST" });
+      await fetch("/api/lora/flash/dump/abort", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          station_id: status.uplink_station_id ?? undefined,
+        }),
+      });
       setDevMessage("Requested LoRa flash dump abort.");
     } finally {
       setBusyAction(null);
     }
   };
 
-  // Waterfall SVG calculations (last 60 hops, oldest left -> newest right)
-  const waterfallHops = useMemo(
-    () => viewData.recentHops.slice(-WATERFALL_LIMIT),
-    [viewData.recentHops]
-  );
-  const svgW = 920;
-  const svgH = 260;
-  const padL = 56;
-  const padR = 20;
-  const padT = 18;
-  const padB = 28;
-  const plotW = svgW - padL - padR;
-  const plotH = svgH - padT - padB;
-  const freqMin = 903.0;
-  const freqMax = 925.5;
-
-  const mapX = (idx: number, total: number) =>
-    total <= 1 ? padL + plotW / 2 : padL + (idx / (total - 1)) * plotW;
-  const mapY = (freq: number) =>
-    padT + ((freqMax - freq) / (freqMax - freqMin)) * plotH;
-
   const blacklistLineBottomPct = rssiToPercent(BLACKLIST_THRESHOLD_DBM);
-  const newestHopsTable = useMemo(
-    () => [...viewData.recentHops].reverse().slice(0, 40),
-    [viewData.recentHops]
-  );
 
   return (
     <div className="space-y-4">
@@ -371,12 +427,40 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
               </h2>
               <p className="font-mono text-xs text-slate-400">
                 16-channel US 902–928 MHz ISM adaptive frequency hopping monitor
-                (stride-7 sequence, -88 dBm blacklist / -95 dBm recovery)
+                (stride-7 sequence, SF7/500 kHz 25 Hz, adaptive 5-sample median noise floor)
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* AFH Scope Selector (Merged vs Per-Station) */}
+            <div className="flex items-center rounded-lg border border-slate-800 bg-[#0B0F19] p-0.5 font-mono text-[10px]">
+              <button
+                type="button"
+                onClick={() => setAfhScope("ALL")}
+                className={`rounded px-2 py-1 font-semibold transition ${
+                  afhScope === "ALL"
+                    ? "bg-cyan-500/20 text-cyan-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                ALL (MERGED)
+              </button>
+              {status.ground_stations.map((gs) => (
+                <button
+                  key={gs.station_id}
+                  type="button"
+                  onClick={() => setAfhScope(gs.station_id)}
+                  className={`rounded px-2 py-1 font-semibold transition ${
+                    afhScope === gs.station_id
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {gs.name}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={togglePause}
@@ -419,7 +503,7 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
             <div className="font-mono text-[10px] text-slate-500">
               {viewData.currentMode === "RECOVERY"
                 ? "SF10 / 125 kHz"
-                : "SF7 / 250 kHz"}
+                : "SF7 / 500 kHz"}
             </div>
           </div>
 
@@ -495,36 +579,36 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
         {/* Hardware Diagnostic Controls */}
         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
           <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
-            RX USB Controls:
+            GS Fleet Controls:
           </span>
           <button
             type="button"
             disabled={!rxUsbConnected || busyAction !== null}
-            onClick={() => handleRxCommand("AFH")}
+            onClick={() => handleRxCommand("AFH", "ALL")}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 px-2.5 py-1 font-mono text-[11px] text-slate-200 transition hover:border-cyan-500/40 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <RefreshCw
-              className={`h-3 w-3 ${busyAction === "rx_AFH" ? "animate-spin" : ""}`}
+              className={`h-3 w-3 ${busyAction === "rx_AFH_ALL" ? "animate-spin" : ""}`}
             />
-            POLL RX AFH
+            POLL ALL GS
           </button>
           <button
             type="button"
             disabled={!rxUsbConnected || busyAction !== null}
-            onClick={() => handleRxCommand("RECOVERY")}
+            onClick={() => handleRxCommand("RECOVERY", "ALL")}
             className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 font-mono text-[11px] text-amber-300 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <ShieldAlert className="h-3 w-3" />
-            RX RECOVERY HUNT
+            ALL RECOVERY HUNT
           </button>
           <button
             type="button"
             disabled={!rxUsbConnected || busyAction !== null}
-            onClick={() => handleRxCommand("NORMAL")}
+            onClick={() => handleRxCommand("NORMAL", "ALL")}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 px-2.5 py-1 font-mono text-[11px] text-slate-200 transition hover:border-cyan-500/40 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Radio className="h-3 w-3" />
-            RX NORMAL
+            ALL NORMAL
           </button>
 
           <span className="ml-2 font-mono text-[10px] uppercase tracking-wider text-slate-400">
@@ -571,7 +655,98 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
                 {devMessage}
               </div>
             )}
-            {rxAfhStatus && (
+            {status.ground_stations.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
+                {status.ground_stations.map((gs) => {
+                  const st = rxAfhStatuses[gs.station_id] ?? gs.afh_status;
+                  return (
+                    <div
+                      key={gs.station_id}
+                      className="rounded-lg border border-slate-800 bg-[#0B0F19] px-3 py-2 font-mono text-[11px] tabular-nums text-slate-300"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <Radio className="h-3.5 w-3.5 text-emerald-400" />
+                          <span className="font-bold text-slate-100">
+                            {gs.name}
+                          </span>
+                          <span className="text-[10px] uppercase text-slate-500">
+                            {gs.transport}
+                          </span>
+                          <span className="text-[10px] text-slate-500">
+                            {gs.device.replace("/dev/", "")}
+                          </span>
+                        </div>
+                        {gs.transport === "usb" && (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => handleRxCommand("AFH", gs.station_id)}
+                              className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[9px] text-slate-200 hover:border-cyan-500/40 disabled:opacity-40"
+                            >
+                              AFH
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => handleRxCommand("RECOVERY", gs.station_id)}
+                              className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[9px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-40"
+                            >
+                              REC
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => handleRxCommand("NORMAL", gs.station_id)}
+                              className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[9px] text-slate-200 hover:border-cyan-500/40 disabled:opacity-40"
+                            >
+                              NORM
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-400">
+                        <span>
+                          RSSI:{" "}
+                          <strong className="text-sky-400">
+                            {gs.latest_rssi !== null
+                              ? `${gs.latest_rssi.toFixed(1)} dBm`
+                              : "--"}
+                          </strong>
+                        </span>
+                        <span>
+                          SNR:{" "}
+                          <strong className="text-emerald-400">
+                            {gs.latest_snr !== null
+                              ? `${gs.latest_snr.toFixed(1)} dB`
+                              : "--"}
+                          </strong>
+                        </span>
+                        <span>
+                          RX/LOSS:{" "}
+                          <strong className="text-slate-200">
+                            {gs.packet_count}/{gs.packet_loss}
+                          </strong>
+                        </span>
+                      </div>
+                      {st && (
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-400">
+                          <span className="text-cyan-300">{st.state}</span>
+                          <span>{st.phy}</span>
+                          <span>
+                            CH {st.ch} ({st.freq.toFixed(1)} MHz)
+                          </span>
+                          <span>{formatHexMask(st.mask)}</span>
+                          <span>Loss: {st.losses}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {status.ground_stations.length === 0 && rxAfhStatus && (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-800 bg-[#0B0F19] px-3 py-2 font-mono text-[11px] tabular-nums text-slate-300">
                 <span className="font-semibold text-cyan-300">
                   RX STATE: {rxAfhStatus.state}
@@ -601,6 +776,32 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
             </h3>
           </div>
           <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+            <label className="flex items-center gap-1.5 rounded border border-slate-700 bg-[#0B0F19] px-2 py-0.5 text-slate-300">
+              <span>UPLINK:</span>
+              <select
+                aria-label="Uplink Ground Station"
+                value={status.uplink_station_id ?? "AUTO"}
+                onChange={(e) =>
+                  onSelectUplink(
+                    e.target.value === "AUTO" ? null : e.target.value
+                  )
+                }
+                className="bg-transparent font-mono text-[10px] font-semibold text-cyan-300 focus:outline-none"
+              >
+                <option value="AUTO" className="bg-slate-900">
+                  Auto (Best RSSI)
+                </option>
+                {usbStations.map((gs) => (
+                  <option
+                    key={gs.station_id}
+                    value={gs.station_id}
+                    className="bg-slate-900"
+                  >
+                    {gs.name}
+                  </option>
+                ))}
+              </select>
+            </label>
             <span className="rounded border border-slate-700 bg-[#0B0F19] px-2 py-0.5 text-slate-300">
               TX REC CH:{" "}
               <strong className="text-cyan-300">
@@ -664,6 +865,17 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
               >
                 USE STRONGEST
                 {strongestChannel ? ` (C${strongestChannel.ch})` : ""}
+              </button>
+              <button
+                type="button"
+                disabled={!rxUsbConnected || busyAction !== null}
+                onClick={handleScanAndSyncGsMask}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-500/10 px-3 py-1.5 font-mono text-xs font-semibold text-purple-300 transition hover:bg-purple-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Waves
+                  className={`h-3.5 w-3.5 ${busyAction === "gs_noise_sync" ? "animate-spin" : ""}`}
+                />
+                SCAN GS NOISE &amp; SYNC MASK
               </button>
             </div>
           </div>
@@ -904,330 +1116,14 @@ export const DeveloperAfhPage: React.FC<DeveloperAfhPageProps> = ({
         </div>
       </section>
 
-      {/* Live Hop Trajectory Waterfall (SVG) */}
-      <section className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Waves className="h-4 w-4 text-emerald-400" />
-            <h3 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-200">
-              Frequency Hop Trajectory (Last {WATERFALL_LIMIT} Hops)
-            </h3>
-          </div>
-          <span className="font-mono text-[10px] text-slate-400">
-            Hover dots for packet details · Dashed line shows stride-7 jumps
-          </span>
-        </div>
-
-        <div className="rounded-lg border border-slate-800 bg-[#070B14] p-2">
-          {waterfallHops.length === 0 ? (
-            <div className="flex h-52 items-center justify-center font-mono text-xs text-slate-500">
-              Waiting for AFH telemetry packets containing channel data…
-            </div>
-          ) : (
-            <svg
-              viewBox={`0 0 ${svgW} ${svgH}`}
-              role="img"
-              aria-label="Frequency hop trajectory across 903.0 to 925.5 MHz for the most recent hops"
-              className="h-auto w-full"
-            >
-              {/* Horizontal grid lines */}
-              {[903.0, 909.0, 915.0, 921.0, 925.5].map((f) => {
-                const y = mapY(f);
-                return (
-                  <g key={f}>
-                    <line
-                      x1={padL}
-                      x2={svgW - padR}
-                      y1={y}
-                      y2={y}
-                      stroke={f === 915.0 ? "rgba(56,189,248,0.35)" : "rgba(148,163,184,0.16)"}
-                      strokeDasharray={f === 915.0 ? "4 4" : undefined}
-                      strokeWidth={1}
-                    />
-                    <text
-                      x={padL - 8}
-                      y={y + 3.5}
-                      textAnchor="end"
-                      fill="#94a3b8"
-                      fontSize={10}
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                    >
-                      {f.toFixed(1)}
-                    </text>
-                  </g>
-                );
-              })}
-
-              {/* Hop transition polyline */}
-              {waterfallHops.length > 1 && (
-                <polyline
-                  fill="none"
-                  stroke="rgba(56,189,248,0.45)"
-                  strokeWidth={1.3}
-                  strokeDasharray="3 3"
-                  points={waterfallHops
-                    .map(
-                      (h, i) =>
-                        `${mapX(i, waterfallHops.length).toFixed(1)},${mapY(h.freqMhz).toFixed(1)}`
-                    )
-                    .join(" ")}
-                />
-              )}
-
-              {/* Hop dots */}
-              {waterfallHops.map((h, i) => {
-                const cx = mapX(i, waterfallHops.length);
-                const cy = mapY(h.freqMhz);
-                const isLatest = i === waterfallHops.length - 1;
-                const dotColor = rssiTierColor(h.rssi).hex;
-                return (
-                  <g key={h.id}>
-                    {isLatest && (
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={9}
-                        fill="none"
-                        stroke="#38bdf8"
-                        strokeWidth={1.5}
-                        opacity={0.85}
-                      />
-                    )}
-                    <circle
-                      cx={cx}
-                      cy={cy}
-                      r={isLatest ? 5 : 3.6}
-                      fill={dotColor}
-                      stroke="#070B14"
-                      strokeWidth={1}
-                    >
-                      <title>
-                        {`Pkt #${h.pkt} | CH ${h.ch} (${h.freqMhz.toFixed(1)} MHz) | RSSI ${h.rssi.toFixed(1)} dBm | SNR ${h.snr.toFixed(1)} dB${h.jumpMhz !== null ? ` | Jump ${h.jumpMhz > 0 ? "+" : ""}${h.jumpMhz.toFixed(1)} MHz` : ""}`}
-                      </title>
-                    </circle>
-                  </g>
-                );
-              })}
-
-              {/* Axis captions */}
-              <text
-                x={padL}
-                y={svgH - 8}
-                fill="#64748b"
-                fontSize={10}
-                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-              >
-                Older ({waterfallHops.length} hops)
-              </text>
-              <text
-                x={svgW - padR}
-                y={svgH - 8}
-                textAnchor="end"
-                fill="#64748b"
-                fontSize={10}
-                fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-              >
-                Latest (Pkt #{waterfallHops[waterfallHops.length - 1].pkt})
-              </text>
-            </svg>
-          )}
-        </div>
-      </section>
-
-      {/* Per-Channel Metrics Table & Recent Hop Feed */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        <section className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-          <h3
-            id="afh-channels-table-title"
-            className="mb-3 font-mono text-xs font-semibold uppercase tracking-wider text-slate-200"
-          >
-            Per-Channel Metrics (CH 0 – CH 15)
-          </h3>
-          <div
-            tabIndex={0}
-            role="region"
-            aria-labelledby="afh-channels-table-title"
-            className="afh-table-wrapper rounded-lg border border-slate-800 bg-[#0B0F19]"
-          >
-            <table className="afh-table afh-channels-table w-full text-left font-mono text-xs tabular-nums">
-              <caption className="sr-only">
-                AFH channel metrics including frequency, hop order, status,
-                packet hits, RSSI statistics, SNR, and TX noise floor
-              </caption>
-              <thead>
-                <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
-                  <th scope="col" className="px-2.5 py-2">CH</th>
-                  <th scope="col" className="px-2.5 py-2">Freq</th>
-                  <th scope="col" className="px-2.5 py-2">Slot</th>
-                  <th scope="col" className="px-2.5 py-2">Status</th>
-                  <th scope="col" className="px-2.5 py-2">Hits</th>
-                  <th scope="col" className="px-2.5 py-2">Last</th>
-                  <th scope="col" className="px-2.5 py-2">Avg</th>
-                  <th scope="col" className="px-2.5 py-2">Min / Max</th>
-                  <th scope="col" className="px-2.5 py-2">SNR</th>
-                  <th scope="col" className="px-2.5 py-2">TX Noise</th>
-                </tr>
-              </thead>
-              <tbody>
-                {viewData.channels.map((ch) => {
-                  const isCurrent = viewData.currentCh === ch.ch;
-                  const txNoise = txAfh?.noise_dbm[ch.ch] ?? null;
-                  const tier = rssiTierColor(ch.avgRssi);
-                  return (
-                    <tr
-                      key={ch.ch}
-                      className={`border-b border-slate-800/60 last:border-b-0 ${
-                        isCurrent ? "bg-cyan-500/10" : ""
-                      }`}
-                    >
-                      <th
-                        scope="row"
-                        className="px-2.5 py-1.5 font-semibold text-slate-100"
-                      >
-                        CH {ch.ch}
-                      </th>
-                      <td className="px-2.5 py-1.5 text-slate-300">
-                        {ch.freqMhz.toFixed(1)}
-                      </td>
-                      <td className="px-2.5 py-1.5 text-slate-400">
-                        #{ch.hopOrder}
-                      </td>
-                      <td className="px-2.5 py-1.5">
-                        {ch.active ? (
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-400">
-                            ACTIVE
-                          </span>
-                        ) : (
-                          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-400">
-                            BLK
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-2.5 py-1.5 text-slate-300">{ch.hits}</td>
-                      <td className="px-2.5 py-1.5 text-slate-300">
-                        {ch.lastRssi !== null ? ch.lastRssi.toFixed(1) : "--"}
-                      </td>
-                      <td className={`px-2.5 py-1.5 font-semibold ${tier.text}`}>
-                        {ch.avgRssi !== null ? ch.avgRssi.toFixed(1) : "--"}
-                      </td>
-                      <td className="px-2.5 py-1.5 text-slate-400">
-                        {ch.minRssi !== null && ch.maxRssi !== null
-                          ? `${ch.minRssi.toFixed(0)} / ${ch.maxRssi.toFixed(0)}`
-                          : "--"}
-                      </td>
-                      <td className="px-2.5 py-1.5 text-slate-300">
-                        {ch.avgSnr !== null ? ch.avgSnr.toFixed(1) : "--"}
-                      </td>
-                      <td className="px-2.5 py-1.5 text-purple-300">
-                        {txNoise !== null ? `${txNoise.toFixed(1)}` : "--"}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
-
-        <section className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-          <h3
-            id="afh-hops-table-title"
-            className="mb-3 font-mono text-xs font-semibold uppercase tracking-wider text-slate-200"
-          >
-            Recent Hop Log (Newest 40)
-          </h3>
-          <div
-            tabIndex={0}
-            role="region"
-            aria-labelledby="afh-hops-table-title"
-            className="afh-table-wrapper rounded-lg border border-slate-800 bg-[#0B0F19]"
-          >
-            <table className="afh-table afh-hops-table w-full text-left font-mono text-xs tabular-nums">
-              <caption className="sr-only">
-                Recent frequency hops with packet ID, channel, frequency, jump
-                delta, RSSI, SNR, channel mask, and mode
-              </caption>
-              <thead>
-                <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
-                  <th scope="col" className="px-2.5 py-2">Pkt</th>
-                  <th scope="col" className="px-2.5 py-2">CH</th>
-                  <th scope="col" className="px-2.5 py-2">Freq</th>
-                  <th scope="col" className="px-2.5 py-2">Jump</th>
-                  <th scope="col" className="px-2.5 py-2">RSSI</th>
-                  <th scope="col" className="px-2.5 py-2">SNR</th>
-                  <th scope="col" className="px-2.5 py-2">Mask</th>
-                  <th scope="col" className="px-2.5 py-2">Mode</th>
-                </tr>
-              </thead>
-              <tbody>
-                {newestHopsTable.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={8}
-                      className="px-3 py-6 text-center text-slate-500"
-                    >
-                      No hops recorded yet.
-                    </td>
-                  </tr>
-                ) : (
-                  newestHopsTable.map((h) => {
-                    const tier = rssiTierColor(h.rssi);
-                    return (
-                      <tr
-                        key={h.id}
-                        className="border-b border-slate-800/60 last:border-b-0"
-                      >
-                        <th
-                          scope="row"
-                          className="px-2.5 py-1.5 font-semibold text-slate-200"
-                        >
-                          #{h.pkt}
-                        </th>
-                        <td className="px-2.5 py-1.5 text-cyan-300">
-                          C{h.ch}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-300">
-                          {h.freqMhz.toFixed(1)}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-400">
-                          {h.jumpMhz !== null
-                            ? `${h.jumpMhz > 0 ? "+" : ""}${h.jumpMhz.toFixed(1)}`
-                            : "--"}
-                        </td>
-                        <td className={`px-2.5 py-1.5 font-semibold ${tier.text}`}>
-                          {h.rssi.toFixed(1)}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-300">
-                          {h.snr.toFixed(1)}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-400">
-                          {h.mask !== null ? formatHexMask(h.mask) : "--"}
-                        </td>
-                        <td className="px-2.5 py-1.5">
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                              h.mode === "RECOVERY"
-                                ? "bg-amber-500/15 text-amber-400"
-                                : "bg-cyan-500/15 text-cyan-300"
-                            }`}
-                          >
-                            {h.mode === "RECOVERY" ? "REC" : "AFH"}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      </div>
-
-      {/* Dual Ground Station Antenna A/B Benchmark */}
+      {/* Multi Ground Station Antenna A/B Benchmark */}
       <AntennaCompare
         status={status}
         data={antennaData}
+        compareSlotA={compareSlotA}
+        compareSlotB={compareSlotB}
+        onSelectCompareA={onSelectCompareA}
+        onSelectCompareB={onSelectCompareB}
         onSelectRx1={onSelectRx1}
         onSelectRx2={onSelectRx2}
         onReset={onResetAntenna}

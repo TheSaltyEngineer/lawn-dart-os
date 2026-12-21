@@ -142,7 +142,21 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
 
         {/* Telemetry Status Pills & Port Controls */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* RX Serial Selector */}
+          {/* Ground Stations Fleet Badges + RX Selector */}
+          {status.ground_stations.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              {status.ground_stations.map((gs) => (
+                <span
+                  key={gs.station_id}
+                  title={`${gs.name} (${gs.device}) — ${gs.packet_count} pkts`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-300"
+                >
+                  <Radio className="h-3 w-3" />
+                  {gs.name}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0B0F19] px-2.5 py-1">
             <Radio
               className={`h-3.5 w-3.5 ${
@@ -168,7 +182,8 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
               )}
               {status.available_ports.map((p) => (
                 <option key={p.device} value={p.device} className="bg-slate-900">
-                  {p.device.replace("/dev/", "")} ({p.role})
+                  {p.name ? `${p.name} ` : ""}
+                  ({p.device.replace("/dev/", "")}) [{p.role}]
                 </option>
               ))}
             </select>
@@ -198,7 +213,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
             <span>
               TX USB:{" "}
               {status.tx_connected && status.tx_port
-                ? status.tx_port.replace("/dev/", "")
+                ? status.tx_name || status.tx_port.replace("/dev/", "")
                 : "NOT PLUGGED"}
             </span>
           </div>
@@ -252,14 +267,22 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
           {/* Packet Loss */}
           <div
             className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs tabular-nums ${
-              status.packet_loss > 0
+              (status.ground_stations.length > 0
+                ? status.merged_packet_loss
+                : status.packet_loss) > 0
                 ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
                 : "border-slate-800 bg-[#0B0F19] text-slate-300"
             }`}
           >
-            {status.packet_loss > 0 && <AlertTriangle className="h-3.5 w-3.5" />}
+            {(status.ground_stations.length > 0
+              ? status.merged_packet_loss
+              : status.packet_loss) > 0 && <AlertTriangle className="h-3.5 w-3.5" />}
             <span className="text-slate-400">LOSS</span>
-            <span className="font-semibold">{status.packet_loss}</span>
+            <span className="font-semibold">
+              {status.ground_stations.length > 0
+                ? status.merged_packet_loss
+                : status.packet_loss}
+            </span>
           </div>
 
           {/* LiPo Battery Voltage */}

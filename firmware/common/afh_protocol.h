@@ -26,33 +26,39 @@ constexpr uint8_t AFH_HOP_SEQUENCE[AFH_NUM_CHANNELS] = {
 };
 
 // ============================================================================
-// Timing & Adaptive Quality Thresholds
+// Timing & Adaptive Quality Thresholds (500 kHz Active PHY, 25 Hz / 40 ms Slot)
 // ============================================================================
-constexpr uint32_t AFH_SLOT_US               = 70000UL;  // ~14.3 Hz active slot (fits TX+TCXO+sense)
-constexpr uint32_t AFH_MISS_GRACE_US         = 8000UL;   // Wait past expected RX done
-constexpr uint32_t AFH_HEADER_EXTRA_GRACE_US = 10000UL;  // Extra wait if HEADER_VALID set
-constexpr uint8_t  AFH_LOCK_MISS_LIMIT       = 12;       // 840 ms -> drop to RX_SEARCH
-constexpr uint32_t AFH_SEARCH_DWELL_MS       = 1300UL;   // > 16 * 70 ms (1120 ms) full hop cycle
+constexpr uint32_t AFH_SLOT_US               = 40000UL;  // 25.0 Hz active slot (44B @ SF7/500k = 23.1 ms ToA)
+constexpr uint32_t AFH_MISS_GRACE_US         = 6000UL;   // Wait past expected RX done
+constexpr uint32_t AFH_HEADER_EXTRA_GRACE_US = 8000UL;   // Extra wait if HEADER_VALID set
+constexpr uint8_t  AFH_LOCK_MISS_LIMIT       = 16;       // 640 ms -> drop to RX_SEARCH
+constexpr uint32_t AFH_SEARCH_DWELL_MS       = 850UL;    // > 16 * 40 ms (640 ms) full hop cycle
 constexpr uint32_t AFH_ANCHOR_DWELL_MS       = 5500UL;   // > 5000 ms standby beacon period
+constexpr uint32_t AFH_RECOVERY_GUARD_MS     = 15000UL;  // Delay 6.5s SF10 Recovery hunt until 15s post-AFH
 
-constexpr float    AFH_NOISE_BLACKLIST_DBM   = -88.0f;   // Blacklist threshold
-constexpr float    AFH_NOISE_RECOVER_DBM     = -95.0f;   // Recovery threshold (7 dB hysteresis)
-constexpr uint8_t  AFH_BAD_STREAK_LIMIT      = 2;
-constexpr uint8_t  AFH_GOOD_STREAK_LIMIT     = 3;
-constexpr uint16_t AFH_REPROBE_INTERVAL_HOPS = 20;
+constexpr float    AFH_NOISE_BLACKLIST_DBM     = -88.0f; // Fallback blacklist threshold
+constexpr float    AFH_NOISE_RECOVER_DBM       = -95.0f; // Fallback recovery threshold (7 dB hysteresis)
+constexpr float    AFH_ADAPTIVE_MARGIN_DB      = 14.0f;  // Band median + 14 dB adaptive threshold
+constexpr float    AFH_NOISE_BLACKLIST_MIN_DBM = -92.0f; // Clamp floor for adaptive threshold
+constexpr float    AFH_NOISE_BLACKLIST_MAX_DBM = -75.0f; // Clamp ceiling for adaptive threshold
+constexpr float    AFH_NOISE_HYSTERESIS_DB     = 7.0f;   // Recovery hysteresis below blacklist
+constexpr uint8_t  AFH_BAD_STREAK_LIMIT        = 3;      // Require 3 bad median scans before blacklisting
+constexpr uint8_t  AFH_GOOD_STREAK_LIMIT       = 3;
+constexpr uint16_t AFH_REPROBE_INTERVAL_HOPS   = 20;
 
-constexpr uint32_t AFH_RSSI_SETTLE_US        = 700UL;
-constexpr uint32_t AFH_RSSI_SAMPLE_GAP_US    = 350UL;
-constexpr uint8_t  AFH_RSSI_SAMPLE_COUNT     = 3;
+constexpr uint32_t AFH_RSSI_SETTLE_US        = 1000UL;
+constexpr uint32_t AFH_RSSI_SAMPLE_GAP_US    = 300UL;
+constexpr uint8_t  AFH_RSSI_SAMPLE_COUNT     = 5;
 
 // ============================================================================
 // Bidirectional Pad / Standby / Recovery Command Window Timing
 // ============================================================================
-constexpr uint32_t AFH_CMD_WINDOW_PAD_MS     = 90UL;     // RX listen window after flagged pad pkt
-constexpr uint32_t AFH_CMD_WINDOW_REC_MS     = 350UL;    // RX listen window after Recovery beacon
-constexpr uint32_t AFH_CMD_TURNAROUND_PAD_MS = 12UL;     // Ground delay before uplink TX (SF7/250k)
-constexpr uint32_t AFH_CMD_TURNAROUND_REC_MS = 20UL;     // Ground delay before uplink TX (SF10/125k)
-constexpr uint8_t  AFH_CMD_WINDOW_INTERVAL   = 16;       // Open pad cmd window every 16 hops when idle
+constexpr uint32_t AFH_CMD_WINDOW_DEADLINE_MS = 65UL;    // Hard deadline from txStartMs (15ms before 80ms slot)
+constexpr uint32_t AFH_CMD_WINDOW_PAD_MS      = 40UL;    // Reference listen window (SF7/500k)
+constexpr uint32_t AFH_CMD_WINDOW_REC_MS      = 350UL;   // RX listen window after Recovery beacon
+constexpr uint32_t AFH_CMD_TURNAROUND_PAD_MS  = 8UL;     // Ground delay before uplink TX (SF7/500k)
+constexpr uint32_t AFH_CMD_TURNAROUND_REC_MS  = 20UL;    // Ground delay before uplink TX (SF10/125k)
+constexpr uint8_t  AFH_CMD_WINDOW_INTERVAL    = 32;      // Open pad cmd window every 32 hops (~1.28s) when idle
 
 constexpr uint8_t  LORA_DUMP_RECS_PER_CHUNK  = 6;        // 6 * 32 = 192 bytes payload
 constexpr uint8_t  LORA_CMD_ERASE_MAGIC      = 0xA5;     // Safety magic required for remote erase
@@ -113,31 +119,97 @@ constexpr uint8_t ACK_SYNC_1      = 0x05; // Rocket -> Ground command ACK
 constexpr uint8_t DUMP_SYNC_1     = 0x06; // Rocket -> Ground flash dump chunk
 
 // ============================================================================
-// Telemetry Binary Packet (44 bytes packed -> ~46.21 ms ToA @ SF7/250k)
+// Telemetry Binary Packet (44 bytes packed -> ~23.1 ms ToA @ SF7/500k)
+// Compact combined IMU + VBAT + GPS + 2-hop lookahead + staged mask epoch
 // ============================================================================
 constexpr uint8_t TX_FLAG_CMD_WINDOW     = 0x01; // Brief RX cmd window follows on curHop
 constexpr uint8_t TX_FLAG_FLIGHT_ARMED   = 0x02; // Launch detected; erase/dump locked out
 constexpr uint8_t TX_FLAG_FLASH_HAS_DATA = 0x04; // >= 1 logged record on flash
 
 struct __attribute__((packed)) TelemetryPacket {
-    uint8_t  sync0;
-    uint8_t  sync1;
+    uint8_t  sync0;         // 0x4C
+    uint8_t  sync1;         // 0x02
     uint32_t packet_id;
     uint32_t timestamp_ms;
-    float    ax;
-    float    ay;
-    float    az;
-    float    gx;
-    float    gy;
-    float    gz;
-    float    vbat;
+    int16_t  ax_mg;         // milli-g (±32.767 g)
+    int16_t  ay_mg;
+    int16_t  az_mg;
+    int16_t  gx_d10;        // 0.1 dps (±3276.7 dps)
+    int16_t  gy_d10;
+    int16_t  gz_d10;
+    uint16_t vbat_mv;       // millivolts (0..65.535 V)
+    int32_t  lat_e7;        // latitude * 1e7
+    int32_t  lon_e7;        // longitude * 1e7
+    int32_t  alt_mm;        // altitude MSL in mm
+    uint8_t  gps_info;      // bit 7: gps_valid, bits 6..0: sats (0..127)
     uint8_t  hop_info;      // High nibble: curHopIdx, Low nibble: nextHopIdx (equal = Standby)
+    uint8_t  hop_lookahead; // High nibble: afterNextHopIdx, Low nibble: mask_epoch (0..15)
     uint16_t channel_mask;  // Bit c = 1 means AFH_CHANNELS_MHZ[c] is active
     uint8_t  tx_flags;      // bits 7..4: preferredRecoveryCh (0..15), bits 2..0: TX_FLAG_*
     uint16_t crc16;
 };
 
 static_assert(sizeof(TelemetryPacket) == 44, "TelemetryPacket must be 44 bytes");
+
+inline int16_t afhPackAccelMg(float g) {
+    float v = g * 1000.0f;
+    if (v > 32767.0f) v = 32767.0f;
+    if (v < -32767.0f) v = -32767.0f;
+    return static_cast<int16_t>(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+}
+
+inline int16_t afhPackGyroD10(float dps) {
+    float v = dps * 10.0f;
+    if (v > 32767.0f) v = 32767.0f;
+    if (v < -32767.0f) v = -32767.0f;
+    return static_cast<int16_t>(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+}
+
+inline uint16_t afhPackVbatMv(float v) {
+    float mv = v * 1000.0f;
+    if (mv < 0.0f) mv = 0.0f;
+    if (mv > 65535.0f) mv = 65535.0f;
+    return static_cast<uint16_t>(mv + 0.5f);
+}
+
+inline uint8_t afhPackGpsInfo(bool valid, uint8_t sats) {
+    uint8_t s = (sats > 127) ? 127 : sats;
+    return static_cast<uint8_t>((valid ? 0x80u : 0x00u) | s);
+}
+
+inline bool afhUnpackGpsValid(uint8_t gpsInfo) {
+    return (gpsInfo & 0x80u) != 0;
+}
+
+inline uint8_t afhUnpackGpsSats(uint8_t gpsInfo) {
+    return static_cast<uint8_t>(gpsInfo & 0x7Fu);
+}
+
+inline uint8_t afhPackLookahead(uint8_t afterNextHopIdx, uint8_t epoch) {
+    return static_cast<uint8_t>(((afterNextHopIdx & 0x0F) << 4) | (epoch & 0x0F));
+}
+
+inline uint8_t afhUnpackAfterNextHop(uint8_t lookahead) {
+    return static_cast<uint8_t>((lookahead >> 4) & 0x0F);
+}
+
+inline uint8_t afhUnpackMaskEpoch(uint8_t lookahead) {
+    return static_cast<uint8_t>(lookahead & 0x0F);
+}
+
+inline float afhMedian5(const float vals[5]) {
+    float s[5] = { vals[0], vals[1], vals[2], vals[3], vals[4] };
+    for (uint8_t i = 1; i < 5; ++i) {
+        float key = s[i];
+        int8_t j = static_cast<int8_t>(i) - 1;
+        while (j >= 0 && s[j] > key) {
+            s[j + 1] = s[j];
+            j--;
+        }
+        s[j + 1] = key;
+    }
+    return s[2];
+}
 
 inline uint8_t afhPackTxFlags(bool cmdWin, bool armed, bool hasFlash, uint8_t recChId) {
     uint8_t f = static_cast<uint8_t>((recChId & 0x0F) << 4);
@@ -197,7 +269,8 @@ enum LoraCommandType : uint8_t {
     LORA_CMD_DUMP_START  = 3,
     LORA_CMD_DUMP_ACK    = 4,
     LORA_CMD_FORCE_REC   = 5,
-    LORA_CMD_GET_INFO    = 6
+    LORA_CMD_GET_INFO    = 6,
+    LORA_CMD_SET_GS_MASK = 7
 };
 
 enum LoraAckStatus : uint8_t {

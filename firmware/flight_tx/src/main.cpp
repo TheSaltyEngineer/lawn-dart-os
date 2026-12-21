@@ -6,6 +6,11 @@
 #include <Adafruit_SPIFlash.h>
 #include "afh_protocol.h"
 
+#ifndef USB_PRODUCT
+#define USB_PRODUCT "Flight-TX"
+#endif
+constexpr const char* DEVICE_NAME = USB_PRODUCT;
+
 // ============================================================================
 // Hardware Configuration & RF Switch Toggle
 // ============================================================================
@@ -27,7 +32,7 @@ constexpr uint8_t LORA_RF_SW = D5;
 // LoRa Radio Parameters (902–928 MHz US ISM, AFH across 16 channels)
 // ============================================================================
 constexpr float   LORA_FREQ_MHZ   = 915.0f;   // Initial anchor & image-cal band
-constexpr float   LORA_BW_KHZ     = 250.0f;   // 250.0 kHz for low latency + solid link margin
+constexpr float   LORA_BW_KHZ     = 500.0f;   // 500.0 kHz DTS active PHY (~23.1 ms ToA -> 25 Hz)
 constexpr uint8_t LORA_SF         = 7;
 constexpr uint8_t LORA_CR         = 5;        // 4/5 coding rate
 constexpr int8_t  LORA_POWER_DBM  = 22;
@@ -37,7 +42,7 @@ constexpr float   LORA_TCXO_VOLTS = 1.8f;
 // Dual-Rate Pipeline Timing & Standby Mode
 // ============================================================================
 constexpr uint32_t IMU_INTERVAL_US         = 10000; // 100 Hz (10 ms) in Active Mode
-constexpr uint8_t  LORA_TX_DIVIDER         = 7;     // 100 Hz / 7 ~= 14.3 Hz (70 ms AFH slot)
+constexpr uint8_t  LORA_TX_DIVIDER         = 4;     // 100 Hz / 4 = 25.0 Hz (40 ms AFH slot)
 constexpr uint32_t STANDBY_IDLE_TIMEOUT_MS = 60000; // Enter standby after 60s stationary
 constexpr uint32_t STANDBY_BEACON_MS       = 5000;  // 0.2 Hz low-power heartbeat beacon in standby
 constexpr float    STANDBY_WAKE_ACCEL_G    = 0.35f; // | |a| - 1g | >= 0.35g wakes immediately
@@ -138,10 +143,16 @@ enum RadioPhase : uint8_t {
     RADIO_CMD_LISTEN
 };
 
-RadioPhase radioPhase       = RADIO_IDLE;
-uint16_t   afhChannelMask   = AFH_ALL_CHANNELS_MASK;
-uint8_t    afhCurHopIdx     = 0;
-uint8_t    afhNextHopIdx    = 1;
+RadioPhase radioPhase        = RADIO_IDLE;
+uint16_t   afhChannelMask     = AFH_ALL_CHANNELS_MASK;
+uint16_t   afhTxCleanMask     = AFH_ALL_CHANNELS_MASK;
+uint16_t   afhGsCleanMask     = AFH_ALL_CHANNELS_MASK;
+uint16_t   afhPendingMask     = AFH_ALL_CHANNELS_MASK;
+uint8_t    afhMaskCommitDelay = 0;
+uint8_t    afhMaskEpoch       = 0;
+uint8_t    afhCurHopIdx       = 0;
+uint8_t    afhNextHopIdx      = 1;
+uint8_t    afhAfterNextHopIdx = 2;
 float      afhNoiseFloorDbm[AFH_NUM_CHANNELS] = {
     -115.0f, -115.0f, -115.0f, -115.0f,
     -115.0f, -115.0f, -115.0f, -115.0f,
@@ -155,7 +166,7 @@ uint8_t    afhReprobeCursor = 0;
 
 uint8_t    senseHopIdx      = 0;
 uint8_t    senseSamples     = 0;
-float      sensePeakRssi    = -140.0f;
+float      senseBuf[AFH_RSSI_SAMPLE_COUNT] = {};
 uint32_t   senseTimerUs     = 0;
 uint32_t   txStartMs        = 0;
 
@@ -390,6 +401,54 @@ void runLoraFlashDump(uint16_t startChunk, float dumpFreqMhz, bool wasRecovery) 
     radioIrqFlag = false;
 }
 
+float afhBandMedianNoiseDbm() {
+    float s[AFH_NUM_CHANNELS];
+    for (uint8_t i = 0; i < AFH_NUM_CHANNELS; ++i) {
+        s[i] = afhNoiseFloorDbm[i];
+    }
+    for (uint8_t i = 1; i < AFH_NUM_CHANNELS; ++i) {
+        float key = s[i];
+        int8_t j = static_cast<int8_t>(i) - 1;
+        while (j >= 0 && s[j] > key) {
+            s[j + 1] = s[j];
+            j--;
+        }
+        s[j + 1] = key;
+    }
+    return 0.5f * (s[AFH_NUM_CHANNELS / 2 - 1] + s[AFH_NUM_CHANNELS / 2]);
+}
+
+float afhAdaptiveBlacklistThresholdDbm() {
+    float thr = afhBandMedianNoiseDbm() + AFH_ADAPTIVE_MARGIN_DB;
+    if (thr < AFH_NOISE_BLACKLIST_MIN_DBM) thr = AFH_NOISE_BLACKLIST_MIN_DBM;
+    if (thr > AFH_NOISE_BLACKLIST_MAX_DBM) thr = AFH_NOISE_BLACKLIST_MAX_DBM;
+    return thr;
+}
+
+uint16_t afhComputeEffectiveMask() {
+    uint16_t m = static_cast<uint16_t>(afhTxCleanMask & afhGsCleanMask);
+    while (afhCountActive(m) < AFH_MIN_ACTIVE_CHANNELS) {
+        uint8_t quietestCh = 0;
+        float quietestRssi = 100.0f;
+        for (uint8_t c = 0; c < AFH_NUM_CHANNELS; ++c) {
+            if ((m & (1u << c)) == 0 && afhNoiseFloorDbm[c] < quietestRssi) {
+                quietestRssi = afhNoiseFloorDbm[c];
+                quietestCh = c;
+            }
+        }
+        m |= static_cast<uint16_t>(1u << quietestCh);
+    }
+    return m;
+}
+
+void afhScheduleMaskUpdate() {
+    uint16_t desired = afhComputeEffectiveMask();
+    if (desired != afhChannelMask && desired != afhPendingMask) {
+        afhPendingMask = desired;
+        afhMaskCommitDelay = 2; // Staged 2-hop commit for drop-tolerant receiver sync
+    }
+}
+
 void handleLoraCommand(const CommandPacket& cmd, float curFreqMhz, bool useRecoveryPhy) {
     // Deduplicate retransmitted commands (except DUMP_ACK which is handled in runLoraFlashDump)
     bool isDup = cmdIdInitialized && (cmd.cmd_id == lastHandledCmdId);
@@ -417,6 +476,25 @@ void handleLoraCommand(const CommandPacket& cmd, float curFreqMhz, bool useRecov
             }
             sendAckPacket(cmd.cmd_id, cmd.cmd_type, ACK_OK, curFreqMhz, useRecoveryPhy);
             break;
+
+        case LORA_CMD_SET_GS_MASK: {
+            uint16_t newGsMask = static_cast<uint16_t>(cmd.arg32 & 0xFFFFu);
+            if (afhCountActive(newGsMask) < AFH_MIN_ACTIVE_CHANNELS) {
+                sendAckPacket(cmd.cmd_id, cmd.cmd_type, ACK_ERR_BAD_ARG, curFreqMhz, useRecoveryPhy);
+                return;
+            }
+            afhGsCleanMask = newGsMask;
+            if (inStandby) {
+                afhChannelMask = afhComputeEffectiveMask();
+                afhPendingMask = afhChannelMask;
+                afhMaskCommitDelay = 0;
+                afhMaskEpoch = static_cast<uint8_t>((afhMaskEpoch + 1) & 0x0F);
+            } else {
+                afhScheduleMaskUpdate();
+            }
+            sendAckPacket(cmd.cmd_id, cmd.cmd_type, ACK_OK, curFreqMhz, useRecoveryPhy);
+            break;
+        }
 
         case LORA_CMD_ERASE_FLASH:
             if (flightDetected && !inRecovery) {
@@ -505,38 +583,43 @@ void listenForCommandBlocking(uint32_t windowMs, float freqMhz, bool useRecovery
     radio.standby();
 }
 
-void afhUpdateChannelQuality(uint8_t ch, float peakRssi) {
+void afhUpdateChannelQuality(uint8_t ch, float medianRssi) {
     if (ch >= AFH_NUM_CHANNELS) {
         return;
     }
 
-    afhNoiseFloorDbm[ch] = 0.7f * afhNoiseFloorDbm[ch] + 0.3f * peakRssi;
+    afhNoiseFloorDbm[ch] = 0.7f * afhNoiseFloorDbm[ch] + 0.3f * medianRssi;
+    float blacklistDbm = afhAdaptiveBlacklistThresholdDbm();
+    float recoverDbm   = blacklistDbm - AFH_NOISE_HYSTERESIS_DB;
+
     uint16_t bit = static_cast<uint16_t>(1u << ch);
-    bool active = (afhChannelMask & bit) != 0;
+    bool active = (afhTxCleanMask & bit) != 0;
 
     if (active) {
         afhGoodStreak[ch] = 0;
-        if (peakRssi >= AFH_NOISE_BLACKLIST_DBM) {
+        if (medianRssi >= blacklistDbm) {
             if (afhBadStreak[ch] < 255) {
                 afhBadStreak[ch]++;
             }
             if (afhBadStreak[ch] >= AFH_BAD_STREAK_LIMIT &&
-                afhCountActive(afhChannelMask) > AFH_MIN_ACTIVE_CHANNELS) {
-                afhChannelMask &= static_cast<uint16_t>(~bit);
+                afhCountActive(afhTxCleanMask) > AFH_MIN_ACTIVE_CHANNELS) {
+                afhTxCleanMask &= static_cast<uint16_t>(~bit);
                 afhBadStreak[ch] = 0;
+                afhScheduleMaskUpdate();
             }
         } else {
             afhBadStreak[ch] = 0;
         }
     } else {
         afhBadStreak[ch] = 0;
-        if (peakRssi <= AFH_NOISE_RECOVER_DBM) {
+        if (medianRssi <= recoverDbm) {
             if (afhGoodStreak[ch] < 255) {
                 afhGoodStreak[ch]++;
             }
             if (afhGoodStreak[ch] >= AFH_GOOD_STREAK_LIMIT) {
-                afhChannelMask |= bit;
+                afhTxCleanMask |= bit;
                 afhGoodStreak[ch] = 0;
+                afhScheduleMaskUpdate();
             }
         } else {
             afhGoodStreak[ch] = 0;
@@ -549,7 +632,7 @@ void afhInitialScan() {
         return;
     }
 
-    afhChannelMask = AFH_ALL_CHANNELS_MASK;
+    afhTxCleanMask = AFH_ALL_CHANNELS_MASK;
     for (uint8_t c = 0; c < AFH_NUM_CHANNELS; ++c) {
         afhBadStreak[c] = 0;
         afhGoodStreak[c] = 0;
@@ -558,39 +641,46 @@ void afhInitialScan() {
         radio.setFrequency(AFH_CHANNELS_MHZ[c], true);
         // Silent RX with zero IRQ mask so DIO1 never fires onRadioTxDone()
         radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, 0, 0, 0);
-        delayMicroseconds(1200);
+        delayMicroseconds(AFH_RSSI_SETTLE_US);
 
-        float peak = -140.0f;
+        float samples[AFH_RSSI_SAMPLE_COUNT] = {};
         for (uint8_t s = 0; s < AFH_RSSI_SAMPLE_COUNT; ++s) {
-            float rssi = radio.getRSSI(false);
-            if (rssi > peak) {
-                peak = rssi;
-            }
+            samples[s] = radio.getRSSI(false);
             if (s + 1 < AFH_RSSI_SAMPLE_COUNT) {
-                delayMicroseconds(300);
+                delayMicroseconds(AFH_RSSI_SAMPLE_GAP_US);
             }
         }
-        afhNoiseFloorDbm[c] = peak;
-        if (peak >= AFH_NOISE_BLACKLIST_DBM) {
-            afhChannelMask &= static_cast<uint16_t>(~(1u << c));
+        afhNoiseFloorDbm[c] = afhMedian5(samples);
+    }
+
+    // Apply adaptive median threshold after scanning all 16 channels
+    float blacklistDbm = afhAdaptiveBlacklistThresholdDbm();
+    for (uint8_t c = 0; c < AFH_NUM_CHANNELS; ++c) {
+        if (afhNoiseFloorDbm[c] >= blacklistDbm) {
+            afhTxCleanMask &= static_cast<uint16_t>(~(1u << c));
         }
     }
 
     // Guarantee at least AFH_MIN_ACTIVE_CHANNELS quietest channels stay enabled
-    while (afhCountActive(afhChannelMask) < AFH_MIN_ACTIVE_CHANNELS) {
+    while (afhCountActive(afhTxCleanMask) < AFH_MIN_ACTIVE_CHANNELS) {
         uint8_t quietestCh = 0;
         float quietestRssi = 100.0f;
         for (uint8_t c = 0; c < AFH_NUM_CHANNELS; ++c) {
-            if ((afhChannelMask & (1u << c)) == 0 && afhNoiseFloorDbm[c] < quietestRssi) {
+            if ((afhTxCleanMask & (1u << c)) == 0 && afhNoiseFloorDbm[c] < quietestRssi) {
                 quietestRssi = afhNoiseFloorDbm[c];
                 quietestCh = c;
             }
         }
-        afhChannelMask |= static_cast<uint16_t>(1u << quietestCh);
+        afhTxCleanMask |= static_cast<uint16_t>(1u << quietestCh);
     }
+
+    afhChannelMask = afhComputeEffectiveMask();
+    afhPendingMask = afhChannelMask;
+    afhMaskCommitDelay = 0;
 
     afhCurHopIdx = afhFirstActiveHop(afhChannelMask);
     afhNextHopIdx = afhNextActiveHop(afhCurHopIdx, afhChannelMask);
+    afhAfterNextHopIdx = afhNextActiveHop(afhNextHopIdx, afhChannelMask);
 
     radio.standby();
     radio.setFrequency(afhHopFreqMhz(afhCurHopIdx), true);
@@ -616,7 +706,6 @@ bool afhFindNextBlacklistedHop(uint8_t& outHopIdx) {
 void afhBeginSilentSense(uint8_t hopIdx, RadioPhase phase) {
     senseHopIdx = static_cast<uint8_t>(hopIdx & 0x0F);
     senseSamples = 0;
-    sensePeakRssi = -140.0f;
     radio.standby();
     radio.setFrequency(afhHopFreqMhz(senseHopIdx), true);
     // Silent RX with zero IRQ mask so DIO1 never fires onRadioTxDone()
@@ -639,15 +728,18 @@ void serviceAfhRadio() {
     }
 
     if (radioPhase == RADIO_TX_ACTIVE) {
-        if (radioIrqFlag || (millis() - txStartMs >= 90UL)) {
+        if (radioIrqFlag || (millis() - txStartMs >= 55UL)) {
             radio.finishTransmit();
             radioIrqFlag = false;
             if (cmdWindowPending) {
                 cmdWindowPending = false;
-                radio.startReceive();
-                cmdListenEndMs = millis() + AFH_CMD_WINDOW_PAD_MS;
-                radioPhase = RADIO_CMD_LISTEN;
-                return;
+                uint32_t deadline = txStartMs + AFH_CMD_WINDOW_DEADLINE_MS;
+                if (static_cast<int32_t>(millis() - deadline) < 0) {
+                    radio.startReceive();
+                    cmdListenEndMs = deadline;
+                    radioPhase = RADIO_CMD_LISTEN;
+                    return;
+                }
             }
             afhCurHopIdx = afhNextHopIdx;
             afhBeginSilentSense(afhCurHopIdx, RADIO_SENSE_NEXT);
@@ -698,26 +790,22 @@ void serviceAfhRadio() {
         return;
     }
 
-    float rssi = radio.getRSSI(false);
-    if (rssi > sensePeakRssi) {
-        sensePeakRssi = rssi;
-    }
-    senseSamples++;
+    senseBuf[senseSamples++] = radio.getRSSI(false);
 
     if (senseSamples < AFH_RSSI_SAMPLE_COUNT) {
         senseTimerUs = micros() + AFH_RSSI_SAMPLE_GAP_US;
         return;
     }
 
-    afhUpdateChannelQuality(afhHopToChannel(senseHopIdx), sensePeakRssi);
+    afhUpdateChannelQuality(afhHopToChannel(senseHopIdx), afhMedian5(senseBuf));
 
     if (radioPhase == RADIO_SENSE_NEXT) {
         // Keep the already-promised afhCurHopIdx so ground_rx stays locked and
-        // receives the updated channel_mask inside the next packet.
+        // receives the staged channel_mask + 2-hop lookahead in the next packet.
         uint8_t reprobeHop = 0;
-        bool hasTimeToReprobe = (loraDivCounter < (LORA_TX_DIVIDER - 1)) ||
-                                (static_cast<int32_t>(nextSampleUs - micros()) > 8000);
-        if (afhChannelMask != AFH_ALL_CHANNELS_MASK &&
+        bool hasTimeToReprobe = (loraDivCounter < (LORA_TX_DIVIDER - 1)) &&
+                                (static_cast<int32_t>(nextSampleUs - micros()) > 5000);
+        if (afhTxCleanMask != AFH_ALL_CHANNELS_MASK &&
             (afhHopCount % AFH_REPROBE_INTERVAL_HOPS) == 0 &&
             hasTimeToReprobe &&
             afhFindNextBlacklistedHop(reprobeHop)) {
@@ -1118,7 +1206,11 @@ void processSerialCommands() {
         if (c == '\n') {
             serialCmdBuf.trim();
             if (serialCmdBuf == "PING") {
-                Serial.println("PONG_FLIGHT_TX");
+                Serial.print("PONG_FLIGHT_TX ");
+                Serial.println(DEVICE_NAME);
+            } else if (serialCmdBuf == "NAME") {
+                Serial.print("NAME ");
+                Serial.println(DEVICE_NAME);
             } else if (serialCmdBuf == "INFO") {
                 handleInfoCommand();
             } else if (serialCmdBuf == "DUMP") {
@@ -1313,39 +1405,53 @@ void loop() {
         if (radioReady && (nowMs - lastBeaconMs >= STANDBY_BEACON_MS)) {
             lastBeaconMs = nowMs;
 
-            // Quick noise check on anchor channel before transmitting
+            // Quick adaptive median noise check on anchor channel before transmitting
             uint8_t anchorHop = afhFirstActiveHop(afhChannelMask);
             radio.standby();
             radio.setFrequency(afhHopFreqMhz(anchorHop), true);
             radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, 0, 0, 0);
             delayMicroseconds(AFH_RSSI_SETTLE_US);
-            float peak = -140.0f;
+            float samples[AFH_RSSI_SAMPLE_COUNT] = {};
             for (uint8_t s = 0; s < AFH_RSSI_SAMPLE_COUNT; ++s) {
-                float rssi = radio.getRSSI(false);
-                if (rssi > peak) peak = rssi;
+                samples[s] = radio.getRSSI(false);
                 if (s + 1 < AFH_RSSI_SAMPLE_COUNT) delayMicroseconds(AFH_RSSI_SAMPLE_GAP_US);
             }
-            afhUpdateChannelQuality(afhHopToChannel(anchorHop), peak);
+            afhUpdateChannelQuality(afhHopToChannel(anchorHop), afhMedian5(samples));
+            if (afhMaskCommitDelay > 0) {
+                afhChannelMask = afhPendingMask;
+                afhMaskCommitDelay = 0;
+                afhMaskEpoch = static_cast<uint8_t>((afhMaskEpoch + 1) & 0x0F);
+            }
 
             // Re-pick anchor if it was just blacklisted
             anchorHop = afhFirstActiveHop(afhChannelMask);
             afhCurHopIdx = anchorHop;
             afhNextHopIdx = anchorHop; // nextHop == curHop signals Standby beacon
+            afhAfterNextHopIdx = anchorHop;
             radio.standby();
             radio.setFrequency(afhHopFreqMhz(anchorHop), true);
 
             float vbat = readVbat();
             TelemetryPacket pkt{};
-            pkt.sync0        = TELEM_SYNC_0;
-            pkt.sync1        = TELEM_SYNC_1;
-            pkt.packet_id    = packetCounter++;
-            pkt.timestamp_ms = nowMs;
-            pkt.ax = ax; pkt.ay = ay; pkt.az = az;
-            pkt.gx = gx; pkt.gy = gy; pkt.gz = gz;
-            pkt.vbat = vbat;
-            pkt.hop_info     = afhPackHopInfo(anchorHop, anchorHop);
-            pkt.channel_mask = afhChannelMask;
-            pkt.tx_flags     = afhPackTxFlags(true, false, (flashRecordCount + pageBufIdx) > 0, preferredRecoveryCh);
+            pkt.sync0         = TELEM_SYNC_0;
+            pkt.sync1         = TELEM_SYNC_1;
+            pkt.packet_id     = packetCounter++;
+            pkt.timestamp_ms  = nowMs;
+            pkt.ax_mg         = afhPackAccelMg(ax);
+            pkt.ay_mg         = afhPackAccelMg(ay);
+            pkt.az_mg         = afhPackAccelMg(az);
+            pkt.gx_d10        = afhPackGyroD10(gx);
+            pkt.gy_d10        = afhPackGyroD10(gy);
+            pkt.gz_d10        = afhPackGyroD10(gz);
+            pkt.vbat_mv       = afhPackVbatMv(vbat);
+            pkt.lat_e7        = lastGpsFix.lat_e7;
+            pkt.lon_e7        = lastGpsFix.lon_e7;
+            pkt.alt_mm        = lastGpsFix.alt_mm;
+            pkt.gps_info      = afhPackGpsInfo(lastGpsFix.valid, lastGpsFix.sats);
+            pkt.hop_info      = afhPackHopInfo(anchorHop, anchorHop);
+            pkt.hop_lookahead = afhPackLookahead(anchorHop, afhMaskEpoch);
+            pkt.channel_mask  = afhChannelMask;
+            pkt.tx_flags      = afhPackTxFlags(true, false, (flashRecordCount + pageBufIdx) > 0, preferredRecoveryCh);
             pkt.crc16 = computeCrc16(
                 reinterpret_cast<const uint8_t*>(&pkt),
                 sizeof(TelemetryPacket) - sizeof(uint16_t)
@@ -1441,7 +1547,7 @@ void loop() {
         }
 
         // 1. Start non-blocking LoRa AFH TX BEFORE QSPI flash write so page
-        //    programming runs concurrently with the ~46.21 ms RF transmission.
+        //    programming runs concurrently with the ~23.1 ms RF transmission.
         loraDivCounter++;
         if (loraDivCounter >= LORA_TX_DIVIDER) {
             loraDivCounter = 0;
@@ -1452,33 +1558,48 @@ void loop() {
             } else if (radioReady) {
                 afhAbortSenseToCurrentHop();
                 if (radioPhase == RADIO_IDLE) {
+                    if (afhMaskCommitDelay > 0) {
+                        afhMaskCommitDelay--;
+                        if (afhMaskCommitDelay == 0) {
+                            afhChannelMask = afhPendingMask;
+                            afhMaskEpoch = static_cast<uint8_t>((afhMaskEpoch + 1) & 0x0F);
+                        }
+                    }
                     afhNextHopIdx = afhNextActiveHop(afhCurHopIdx, afhChannelMask);
+                    uint16_t afterMask = (afhMaskCommitDelay == 1) ? afhPendingMask : afhChannelMask;
+                    afhAfterNextHopIdx = afhNextActiveHop(afhNextHopIdx, afterMask);
+
                     bool padIdle = !flightDetected && (tsMs - lastMotionMs >= 2000UL);
                     bool openCmdWin = padIdle && (((afhHopCount + 1) % AFH_CMD_WINDOW_INTERVAL) == 0);
                     cmdWindowPending = openCmdWin;
                     skipNextTxSlot   = openCmdWin;
 
                     TelemetryPacket pkt{};
-                    pkt.sync0        = TELEM_SYNC_0;
-                    pkt.sync1        = TELEM_SYNC_1;
-                    pkt.packet_id    = packetCounter++;
-                    pkt.timestamp_ms = tsMs;
-                    pkt.ax           = ax;
-                    pkt.ay           = ay;
-                    pkt.az           = az;
-                    pkt.gx           = gx;
-                    pkt.gy           = gy;
-                    pkt.gz           = gz;
-                    pkt.vbat         = vbat;
-                    pkt.hop_info     = afhPackHopInfo(afhCurHopIdx, afhNextHopIdx);
-                    pkt.channel_mask = afhChannelMask;
-                    pkt.tx_flags     = afhPackTxFlags(
+                    pkt.sync0         = TELEM_SYNC_0;
+                    pkt.sync1         = TELEM_SYNC_1;
+                    pkt.packet_id     = packetCounter++;
+                    pkt.timestamp_ms  = tsMs;
+                    pkt.ax_mg         = afhPackAccelMg(ax);
+                    pkt.ay_mg         = afhPackAccelMg(ay);
+                    pkt.az_mg         = afhPackAccelMg(az);
+                    pkt.gx_d10        = afhPackGyroD10(gx);
+                    pkt.gy_d10        = afhPackGyroD10(gy);
+                    pkt.gz_d10        = afhPackGyroD10(gz);
+                    pkt.vbat_mv       = afhPackVbatMv(vbat);
+                    pkt.lat_e7        = lastGpsFix.lat_e7;
+                    pkt.lon_e7        = lastGpsFix.lon_e7;
+                    pkt.alt_mm        = lastGpsFix.alt_mm;
+                    pkt.gps_info      = afhPackGpsInfo(lastGpsFix.valid, lastGpsFix.sats);
+                    pkt.hop_info      = afhPackHopInfo(afhCurHopIdx, afhNextHopIdx);
+                    pkt.hop_lookahead = afhPackLookahead(afhAfterNextHopIdx, afhMaskEpoch);
+                    pkt.channel_mask  = (afhMaskCommitDelay > 0) ? afhPendingMask : afhChannelMask;
+                    pkt.tx_flags      = afhPackTxFlags(
                         openCmdWin,
                         flightDetected,
                         (flashRecordCount + pageBufIdx) > 0,
                         preferredRecoveryCh
                     );
-                    pkt.crc16        = computeCrc16(
+                    pkt.crc16         = computeCrc16(
                         reinterpret_cast<const uint8_t*>(&pkt),
                         sizeof(TelemetryPacket) - sizeof(uint16_t)
                     );

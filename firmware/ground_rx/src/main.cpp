@@ -4,6 +4,11 @@
 #include <bluefruit.h>
 #include "afh_protocol.h"
 
+#ifndef USB_PRODUCT
+#define USB_PRODUCT "GS-1"
+#endif
+constexpr const char* STATION_NAME = USB_PRODUCT;
+
 // ============================================================================
 // Hardware Configuration & RF Switch Toggle
 // ============================================================================
@@ -25,7 +30,7 @@ constexpr uint8_t LORA_RF_SW = D5;
 // LoRa Radio Parameters (Must match flight_tx)
 // ============================================================================
 constexpr float   LORA_FREQ_MHZ   = 915.0f;   // Initial anchor & image-cal band
-constexpr float   LORA_BW_KHZ     = 250.0f;
+constexpr float   LORA_BW_KHZ     = 500.0f;   // 500.0 kHz DTS active PHY (must match flight_tx)
 constexpr uint8_t LORA_SF         = 7;
 constexpr uint8_t LORA_CR         = 5;
 constexpr int8_t  LORA_POWER_DBM  = 22;
@@ -63,16 +68,39 @@ RxPhyMode  rxPhyMode            = PHY_FLIGHT_AFH;
 bool       recoveryHuntForced   = false;
 uint16_t   rxChannelMask        = AFH_ALL_CHANNELS_MASK;
 uint8_t    rxHopIdx             = 0;
+uint8_t    rxAfterNextHopIdx    = 0;
+bool       hasAfterNextHop      = false;
 uint8_t    rxRecSlotIdx         = 0;
 uint8_t    preferredRecoveryCh  = RECOVERY_DEFAULT_CH; // Actual ch ID 0..15
 uint32_t   expectedNextRxDoneUs = 0;
 uint8_t    missedHops           = 0;
+uint32_t   lastActiveTelemMs    = 0;
 uint32_t   searchDwellStartMs   = 0;
 uint32_t   searchDwellLimitMs   = AFH_ANCHOR_DWELL_MS;
 bool       searchCheckRecoveryNext = false;
 bool       headerGraceUsed      = false;
 uint32_t   rxTotalHops          = 0;
 uint32_t   rxLockLosses         = 0;
+
+uint8_t stationSearchStartHop() {
+    // Stagger RX_SEARCH starting hops across stations: GS-1 -> 0, GS-2 -> 8, GS-3 -> 4, GS-4 -> 12
+    static const uint8_t kOffsets[4] = { 0, 8, 4, 12 };
+    int idx = 0;
+    const char* p = STATION_NAME;
+    while (*p != '\0') {
+        if (*p >= '0' && *p <= '9') {
+            idx = 0;
+            while (*p >= '0' && *p <= '9') {
+                idx = idx * 10 + (*p - '0');
+                p++;
+            }
+            break;
+        }
+        p++;
+    }
+    if (idx <= 0) idx = 1;
+    return kOffsets[(idx - 1) & 3];
+}
 
 // Uplink command queue (sent during flight_tx cmd window)
 bool          rxCmdQueued      = false;
@@ -245,32 +273,34 @@ void sendDumpAckPacket(uint32_t nextChunkOrAbort) {
 }
 
 void emitLoraAckJson(const AckPacket& ack) {
-    char buf[224];
+    char buf[256];
     snprintf(
         buf,
         sizeof(buf),
         "{\"type\":\"lora_ack\",\"cmd_id\":%u,\"cmd_type\":%u,\"status\":%u,"
-        "\"rec_ch\":%u,\"flash_records\":%lu,\"flash_used\":%lu,\"total_chunks\":%u}",
+        "\"rec_ch\":%u,\"flash_records\":%lu,\"flash_used\":%lu,\"total_chunks\":%u,\"gs\":\"%s\"}",
         ack.cmd_id,
         ack.cmd_type,
         ack.status,
         ack.rec_ch,
         static_cast<unsigned long>(ack.flash_records),
         static_cast<unsigned long>(ack.flash_used),
-        ack.total_chunks
+        ack.total_chunks,
+        STATION_NAME
     );
     emitLine(buf);
 }
 
 void emitDumpDone(bool aborted) {
-    char buf[128];
+    char buf[160];
     snprintf(
         buf,
         sizeof(buf),
-        "{\"type\":\"lora_dump_done\",\"chunks\":%u,\"total\":%u,\"aborted\":%s}",
+        "{\"type\":\"lora_dump_done\",\"chunks\":%u,\"total\":%u,\"aborted\":%s,\"gs\":\"%s\"}",
         dumpChunksReceived,
         dumpTotalChunks,
-        aborted ? "true" : "false"
+        aborted ? "true" : "false",
+        STATION_NAME
     );
     emitLine(buf);
 }
@@ -281,7 +311,7 @@ bool executeUplinkCommandExchange(float freqMhz, bool useRecoveryPhy) {
     }
 
     uint32_t turnaroundMs = useRecoveryPhy ? AFH_CMD_TURNAROUND_REC_MS : AFH_CMD_TURNAROUND_PAD_MS;
-    uint32_t ackTimeoutMs = useRecoveryPhy ? 650UL : 180UL;
+    uint32_t ackTimeoutMs = useRecoveryPhy ? 650UL : 95UL;
 
     delay(turnaroundMs);
     setRxPhyMode(useRecoveryPhy ? PHY_RECOVERY_LR : PHY_FLIGHT_AFH);
@@ -356,13 +386,14 @@ bool executeUplinkCommandExchange(float freqMhz, bool useRecoveryPhy) {
     }
     if (queuedCmdRetries == 0) {
         rxCmdQueued = false;
-        char errBuf[128];
+        char errBuf[160];
         snprintf(
             errBuf,
             sizeof(errBuf),
-            "{\"type\":\"lora_ack\",\"cmd_id\":%u,\"cmd_type\":%u,\"status\":255,\"error\":\"timeout\"}",
+            "{\"type\":\"lora_ack\",\"cmd_id\":%u,\"cmd_type\":%u,\"status\":255,\"error\":\"timeout\",\"gs\":\"%s\"}",
             queuedCmd.cmd_id,
-            queuedCmd.cmd_type
+            queuedCmd.cmd_type,
+            STATION_NAME
         );
         emitLine(errBuf);
     }
@@ -397,13 +428,23 @@ void serviceRxAfh() {
         if (missedHops >= AFH_LOCK_MISS_LIMIT) {
             rxLockLosses++;
             rxRecSlotIdx = 0;
-            searchCheckRecoveryNext = true;
-            enterRxSearch(afhFirstActiveHop(rxChannelMask), 1300UL);
+            hasAfterNextHop = false;
+            bool allowRec = (lastActiveTelemMs == 0) || ((millis() - lastActiveTelemMs) >= AFH_RECOVERY_GUARD_MS);
+            searchCheckRecoveryNext = allowRec;
+            uint8_t startHop = stationSearchStartHop();
+            uint32_t dwell = (startHop == 0) ? AFH_ANCHOR_DWELL_MS : AFH_SEARCH_DWELL_MS;
+            enterRxSearch(startHop, dwell);
             return;
         }
 
         expectedNextRxDoneUs += AFH_SLOT_US;
-        tuneRxToHop(afhNextActiveHop(rxHopIdx, rxChannelMask));
+        if (missedHops == 1 && hasAfterNextHop) {
+            hasAfterNextHop = false;
+            tuneRxToHop(rxAfterNextHopIdx);
+        } else {
+            hasAfterNextHop = false;
+            tuneRxToHop(afhNextActiveHop(rxHopIdx, rxChannelMask));
+        }
     } else if (rxState == RX_LOCKED_STANDBY) {
         if (millis() - lastValidRxMs > 7500UL) {
             rxRecSlotIdx = 0;
@@ -420,6 +461,7 @@ void serviceRxAfh() {
     } else {
         // RX_SEARCH
         uint32_t elapsedMs = millis() - searchDwellStartMs;
+        bool allowRecCheck = (lastActiveTelemMs == 0) || ((millis() - lastActiveTelemMs) >= AFH_RECOVERY_GUARD_MS);
 
         if (rxPhyMode == PHY_RECOVERY_LR) {
             if (elapsedMs >= searchDwellLimitMs) {
@@ -440,7 +482,8 @@ void serviceRxAfh() {
         }
 
         // PHY_FLIGHT_AFH search
-        if (searchDwellLimitMs == AFH_ANCHOR_DWELL_MS &&
+        if (allowRecCheck &&
+            searchDwellLimitMs == AFH_ANCHOR_DWELL_MS &&
             elapsedMs >= AFH_SEARCH_DWELL_MS &&
             radio.getRSSI(false) >= AFH_NOISE_BLACKLIST_DBM) {
             searchCheckRecoveryNext = true;
@@ -448,7 +491,7 @@ void serviceRxAfh() {
         }
 
         if (elapsedMs >= searchDwellLimitMs) {
-            if (searchCheckRecoveryNext || (rxHopIdx % 4) == 0) {
+            if (allowRecCheck && (searchCheckRecoveryNext || (rxHopIdx % 4) == 0)) {
                 searchCheckRecoveryNext = false;
                 searchDwellStartMs = millis();
                 searchDwellLimitMs = RECOVERY_SEARCH_DWELL_MS;
@@ -468,7 +511,7 @@ void formatAfhStatus(char* buf, size_t bufLen) {
                            (rxState == RX_LOCKED_RECOVERY) ? "LOCKED_RECOVERY" :
                            (rxState == RX_LORA_DUMP)       ? "LORA_DUMP"       :
                                                              "SEARCH";
-    const char* phyStr = (rxPhyMode == PHY_RECOVERY_LR) ? "SF10/125k" : "SF7/250k";
+    const char* phyStr = (rxPhyMode == PHY_RECOVERY_LR) ? "SF10/125k" : "SF7/500k";
     uint8_t ch = (rxPhyMode == PHY_RECOVERY_LR)
         ? currentRecoveryChId()
         : afhHopToChannel(rxHopIdx);
@@ -476,7 +519,7 @@ void formatAfhStatus(char* buf, size_t bufLen) {
     snprintf(
         buf,
         bufLen,
-        "AFH state=%s phy=%s ch=%u freq=%.1f mask=0x%X active=%u missed=%u hops=%lu losses=%lu",
+        "AFH state=%s phy=%s ch=%u freq=%.1f mask=0x%X active=%u missed=%u hops=%lu losses=%lu name=%s",
         stateStr,
         phyStr,
         ch,
@@ -485,8 +528,89 @@ void formatAfhStatus(char* buf, size_t bufLen) {
         afhCountActive(rxChannelMask),
         missedHops,
         static_cast<unsigned long>(rxTotalHops),
-        static_cast<unsigned long>(rxLockLosses)
+        static_cast<unsigned long>(rxLockLosses),
+        STATION_NAME
     );
+}
+
+void handleScanNoiseCommand(bool fromBle) {
+    auto reply = [fromBle](const char* s) {
+        if (fromBle) bleuart.println(s);
+        else Serial.println(s);
+    };
+    if (!radioReady) {
+        reply("NOISE_ERR RADIO_NOT_READY");
+        return;
+    }
+
+    RxPhyMode prevPhy = rxPhyMode;
+    uint8_t prevHop = rxHopIdx;
+    uint8_t prevRecSlot = rxRecSlotIdx;
+
+    setRxPhyMode(PHY_FLIGHT_AFH);
+    float medians[AFH_NUM_CHANNELS] = {};
+    for (uint8_t c = 0; c < AFH_NUM_CHANNELS; ++c) {
+        radio.standby();
+        radio.setFrequency(AFH_CHANNELS_MHZ[c], true);
+        radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, 0, 0, 0);
+        delayMicroseconds(AFH_RSSI_SETTLE_US);
+        float samples[AFH_RSSI_SAMPLE_COUNT] = {};
+        for (uint8_t s = 0; s < AFH_RSSI_SAMPLE_COUNT; ++s) {
+            samples[s] = radio.getRSSI(false);
+            if (s + 1 < AFH_RSSI_SAMPLE_COUNT) delayMicroseconds(AFH_RSSI_SAMPLE_GAP_US);
+        }
+        medians[c] = afhMedian5(samples);
+    }
+
+    // Compute adaptive band median threshold
+    float sorted[AFH_NUM_CHANNELS];
+    for (uint8_t i = 0; i < AFH_NUM_CHANNELS; ++i) sorted[i] = medians[i];
+    for (uint8_t i = 1; i < AFH_NUM_CHANNELS; ++i) {
+        float key = sorted[i];
+        int8_t j = static_cast<int8_t>(i) - 1;
+        while (j >= 0 && sorted[j] > key) {
+            sorted[j + 1] = sorted[j];
+            j--;
+        }
+        sorted[j + 1] = key;
+    }
+    float bandMed = 0.5f * (sorted[AFH_NUM_CHANNELS / 2 - 1] + sorted[AFH_NUM_CHANNELS / 2]);
+    float thr = bandMed + AFH_ADAPTIVE_MARGIN_DB;
+    if (thr < AFH_NOISE_BLACKLIST_MIN_DBM) thr = AFH_NOISE_BLACKLIST_MIN_DBM;
+    if (thr > AFH_NOISE_BLACKLIST_MAX_DBM) thr = AFH_NOISE_BLACKLIST_MAX_DBM;
+
+    uint16_t cleanMask = AFH_ALL_CHANNELS_MASK;
+    for (uint8_t c = 0; c < AFH_NUM_CHANNELS; ++c) {
+        if (medians[c] >= thr) {
+            cleanMask &= static_cast<uint16_t>(~(1u << c));
+        }
+    }
+    while (afhCountActive(cleanMask) < AFH_MIN_ACTIVE_CHANNELS) {
+        uint8_t quietest = 0;
+        float best = 100.0f;
+        for (uint8_t c = 0; c < AFH_NUM_CHANNELS; ++c) {
+            if ((cleanMask & (1u << c)) == 0 && medians[c] < best) {
+                best = medians[c];
+                quietest = c;
+            }
+        }
+        cleanMask |= static_cast<uint16_t>(1u << quietest);
+    }
+
+    // Restore radio state
+    if (prevPhy == PHY_RECOVERY_LR) {
+        tuneRxRecoveryChannel(prevRecSlot);
+    } else {
+        tuneRxToHop(prevHop);
+    }
+
+    char buf[256];
+    int pos = snprintf(buf, sizeof(buf), "NOISE ");
+    for (uint8_t c = 0; c < AFH_NUM_CHANNELS && pos < static_cast<int>(sizeof(buf)) - 48; ++c) {
+        pos += snprintf(buf + pos, sizeof(buf) - pos, "%s%.1f", (c > 0) ? "," : "", medians[c]);
+    }
+    snprintf(buf + pos, sizeof(buf) - pos, " clean=0x%X name=%s", cleanMask, STATION_NAME);
+    reply(buf);
 }
 
 void handleTextCommand(const String& cmd, bool fromBle) {
@@ -496,11 +620,19 @@ void handleTextCommand(const String& cmd, bool fromBle) {
     };
 
     if (cmd == "PING") {
-        reply("PONG_GROUND_RX");
+        char pongBuf[48];
+        snprintf(pongBuf, sizeof(pongBuf), "PONG_GROUND_RX %s", STATION_NAME);
+        reply(pongBuf);
+    } else if (cmd == "NAME") {
+        char nameBuf[48];
+        snprintf(nameBuf, sizeof(nameBuf), "NAME %s", STATION_NAME);
+        reply(nameBuf);
     } else if (cmd == "AFH") {
-        char statusBuf[160];
+        char statusBuf[192];
         formatAfhStatus(statusBuf, sizeof(statusBuf));
         reply(statusBuf);
+    } else if (cmd == "SCAN_NOISE") {
+        handleScanNoiseCommand(fromBle);
     } else if (cmd == "RECOVERY") {
         recoveryHuntForced = true;
         rxRecSlotIdx = 0;
@@ -510,8 +642,19 @@ void handleTextCommand(const String& cmd, bool fromBle) {
         recoveryHuntForced = false;
         rxRecSlotIdx = 0;
         searchCheckRecoveryNext = false;
-        enterRxSearch(0, AFH_ANCHOR_DWELL_MS);
+        uint8_t startHop = stationSearchStartHop();
+        enterRxSearch(startHop, (startHop == 0) ? AFH_ANCHOR_DWELL_MS : AFH_SEARCH_DWELL_MS);
         reply("RECOVERY_HUNT_OFF");
+    } else if (cmd.startsWith("CMD_SET_GS_MASK ")) {
+        String arg = cmd.substring(16);
+        arg.trim();
+        uint32_t maskVal = static_cast<uint32_t>(strtoul(arg.c_str(), nullptr, 0)) & 0xFFFFu;
+        if (afhCountActive(static_cast<uint16_t>(maskVal)) >= AFH_MIN_ACTIVE_CHANNELS) {
+            queueLoraCommand(LORA_CMD_SET_GS_MASK, 0, maskVal);
+            reply("CMD_QUEUED SET_GS_MASK");
+        } else {
+            reply("CMD_ERR BAD_MASK");
+        }
     } else if (cmd.startsWith("CMD_SET_REC_CH ")) {
         int ch = cmd.substring(15).toInt();
         if (ch >= 0 && ch < AFH_NUM_CHANNELS) {
@@ -586,7 +729,7 @@ void setupBleUart() {
     Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
     Bluefruit.begin();
     Bluefruit.setTxPower(4);
-    Bluefruit.setName("LawnDart-RX");
+    Bluefruit.setName(STATION_NAME);
 
     bleuart.begin();
 
@@ -641,9 +784,10 @@ void setup() {
 #endif
         radio.setDio1Action(onRadioDio1);
         radioReady = true;
+        uint8_t startHop = stationSearchStartHop();
         searchDwellStartMs = millis();
-        searchDwellLimitMs = AFH_ANCHOR_DWELL_MS;
-        tuneRxToHop(0); // Start on 915.0 MHz anchor
+        searchDwellLimitMs = (startHop == 0) ? AFH_ANCHOR_DWELL_MS : AFH_SEARCH_DWELL_MS;
+        tuneRxToHop(startHop); // Staggered start hop across GS-1..GS-4
     }
 }
 
@@ -720,28 +864,50 @@ void loop() {
                 bool    armed      = (pkt.tx_flags & TX_FLAG_FLIGHT_ARMED) != 0;
                 bool    hasFlash   = (pkt.tx_flags & TX_FLAG_FLASH_HAS_DATA) != 0;
                 uint8_t txRecCh    = afhUnpackRecCh(pkt.tx_flags);
+                bool    gpsOk      = afhUnpackGpsValid(pkt.gps_info);
+                uint8_t gpsSats    = afhUnpackGpsSats(pkt.gps_info);
+                float   ax         = static_cast<float>(pkt.ax_mg) * 0.001f;
+                float   ay         = static_cast<float>(pkt.ay_mg) * 0.001f;
+                float   az         = static_cast<float>(pkt.az_mg) * 0.001f;
+                float   gx         = static_cast<float>(pkt.gx_d10) * 0.1f;
+                float   gy         = static_cast<float>(pkt.gy_d10) * 0.1f;
+                float   gz         = static_cast<float>(pkt.gz_d10) * 0.1f;
+                float   vbat       = static_cast<float>(pkt.vbat_mv) * 0.001f;
+
+                rxAfterNextHopIdx = afhUnpackAfterNextHop(pkt.hop_lookahead);
+                hasAfterNextHop   = (pktNextHop != pktCurHop);
+                if (pktNextHop != pktCurHop) {
+                    lastActiveTelemMs = millis();
+                }
                 if (pkt.channel_mask != 0) {
                     rxChannelMask = pkt.channel_mask;
                 }
 
-                // Emit telemetry JSON
-                char jsonBuf[384];
+                // Emit compact combined IMU + VBAT + GPS + AFH telemetry JSON
+                char jsonBuf[448];
                 snprintf(
                     jsonBuf,
                     sizeof(jsonBuf),
                     "{\"type\":\"telem\",\"pkt\":%lu,\"ts\":%lu,"
-                    "\"ax\":%.4f,\"ay\":%.4f,\"az\":%.4f,"
-                    "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
+                    "\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f,"
+                    "\"gx\":%.1f,\"gy\":%.1f,\"gz\":%.1f,"
                     "\"vbat\":%.3f,\"rssi\":%.1f,\"snr\":%.1f,"
                     "\"ch\":%u,\"freq\":%.1f,\"mask\":%u,"
-                    "\"rec_ch\":%u,\"armed\":%u,\"has_flash\":%u}",
+                    "\"rec_ch\":%u,\"armed\":%u,\"has_flash\":%u,"
+                    "\"lat\":%.7f,\"lon\":%.7f,\"alt_m\":%.2f,\"sats\":%u,\"gps_ok\":%u,\"gs\":\"%s\"}",
                     static_cast<unsigned long>(pkt.packet_id),
                     static_cast<unsigned long>(pkt.timestamp_ms),
-                    pkt.ax, pkt.ay, pkt.az,
-                    pkt.gx, pkt.gy, pkt.gz,
-                    pkt.vbat, rssi, snr,
+                    ax, ay, az,
+                    gx, gy, gz,
+                    vbat, rssi, snr,
                     pktCh, pktFreqMhz, rxChannelMask,
-                    txRecCh, armed ? 1u : 0u, hasFlash ? 1u : 0u
+                    txRecCh, armed ? 1u : 0u, hasFlash ? 1u : 0u,
+                    static_cast<double>(pkt.lat_e7) * 1e-7,
+                    static_cast<double>(pkt.lon_e7) * 1e-7,
+                    static_cast<double>(pkt.alt_mm) * 1e-3,
+                    gpsSats,
+                    gpsOk ? 1u : 0u,
+                    STATION_NAME
                 );
 
                 missedHops = 0;
@@ -807,7 +973,7 @@ void loop() {
                     "\"ax\":0.0,\"ay\":0.0,\"az\":1.0,\"gx\":0.0,\"gy\":0.0,\"gz\":0.0,"
                     "\"vbat\":%.3f,\"rssi\":%.1f,\"snr\":%.1f,"
                     "\"ch\":%u,\"freq\":%.1f,\"rec_ch\":%u,\"lat\":%.7f,\"lon\":%.7f,"
-                    "\"alt_m\":%.2f,\"sats\":%u,\"fix_age_s\":%u,\"gps_ok\":%u,\"low_bat\":%u}",
+                    "\"alt_m\":%.2f,\"sats\":%u,\"fix_age_s\":%u,\"gps_ok\":%u,\"low_bat\":%u,\"gs\":\"%s\"}",
                     static_cast<unsigned long>(rpkt.packet_id),
                     static_cast<unsigned long>(rpkt.timestamp_ms),
                     rpkt.vbat, rssi, snr,
@@ -818,7 +984,8 @@ void loop() {
                     rpkt.gps_sats,
                     rpkt.fix_age_s,
                     gpsOk ? 1u : 0u,
-                    lowBat ? 1u : 0u
+                    lowBat ? 1u : 0u,
+                    STATION_NAME
                 );
                 emitLine(jsonBuf);
 

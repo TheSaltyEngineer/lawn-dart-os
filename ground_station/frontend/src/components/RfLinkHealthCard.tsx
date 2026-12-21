@@ -106,7 +106,7 @@ export const RfLinkHealthCard: React.FC<RfLinkHealthCardProps> = ({
       <div className="mt-2 flex items-center justify-between font-mono text-[10px] text-slate-500">
         <span className="flex items-center gap-1">
           <Radio className="h-3 w-3" />
-          SF7 / BW 250 kHz / CR 4:5
+          SF7 / BW 500 kHz / CR 4:5
         </span>
         <span className="truncate max-w-[200px]" title={sessionLogFile ?? ""}>
           {sessionLogFile ? `LOG: ${sessionLogFile}` : "LOG: WAITING"}

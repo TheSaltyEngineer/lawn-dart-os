@@ -25,6 +25,7 @@ export interface TelemetryFrame {
   rec_ch?: number | null;
   armed?: number | null;
   has_flash?: number | null;
+  gs?: string | null;
 }
 
 export interface LoraAckEvent {
@@ -37,6 +38,7 @@ export interface LoraAckEvent {
   total_chunks?: number | null;
   error?: string | null;
   queued_reply?: string | null;
+  station_id?: string | null;
 }
 
 export interface LoraDumpState {
@@ -113,12 +115,32 @@ export interface RxAfhStatus {
   hops: number;
   losses: number;
   raw: string;
+  name?: string;
 }
 
 export interface PortInfo {
   device: string;
   description: string;
   role: "ground_rx" | "flight_tx" | "unknown";
+  name?: string | null;
+  serial_number?: string | null;
+}
+
+export interface GroundStationInfo {
+  station_id: string;
+  name: string;
+  device: string;
+  transport: "usb" | "ble";
+  connected: boolean;
+  packet_count: number;
+  packet_loss: number;
+  latest_rssi: number | null;
+  latest_snr: number | null;
+  latest_ch: number | null;
+  latest_freq: number | null;
+  latest_mode: string | null;
+  session_log_file: string | null;
+  afh_status: RxAfhStatus | null;
 }
 
 export interface SystemStatus {
@@ -128,12 +150,17 @@ export interface SystemStatus {
   rx2_connected: boolean;
   tx_port: string | null;
   tx_connected: boolean;
+  tx_name?: string | null;
   available_ports: PortInfo[];
   session_log_file: string | null;
   packet_count: number;
   packet_loss: number;
   rx2_packet_count: number;
   rx2_packet_loss: number;
+  ground_stations: GroundStationInfo[];
+  uplink_station_id: string | null;
+  merged_packet_count: number;
+  merged_packet_loss: number;
 }
 
 export interface RxChannelStats {

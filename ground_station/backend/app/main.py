@@ -3,8 +3,9 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -12,13 +13,17 @@ from fastapi.staticfiles import StaticFiles
 from .models import (
     EraseResponse,
     FlashInfoResponse,
+    GsNoiseScanResponse,
     LogFileInfo,
     LoraAckResponse,
     LoraDumpStartRequest,
+    LoraSetGsMaskRequest,
     LoraSetRecChRequest,
+    LoraTargetRequest,
     RxCommandRequest,
     RxCommandResponse,
     SelectPortRequest,
+    SelectUplinkRequest,
     StandbyModeRequest,
     StandbyModeResponse,
     StatusResponse,
@@ -70,6 +75,31 @@ async def select_rx_port(req: SelectPortRequest) -> StatusResponse:
 @app.post("/api/ports/rx2", response_model=StatusResponse)
 async def select_rx2_port(req: SelectPortRequest) -> StatusResponse:
     return await asyncio.to_thread(serial_manager.select_rx2_port, req.device)
+
+
+@app.post("/api/ports/gs/connect", response_model=StatusResponse)
+async def connect_gs_port(req: SelectPortRequest) -> StatusResponse:
+    if not req.device:
+        raise HTTPException(status_code=400, detail="device is required.")
+    try:
+        return await asyncio.to_thread(serial_manager.connect_gs_port, req.device)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/ports/gs/disconnect", response_model=StatusResponse)
+async def disconnect_gs_port(req: SelectPortRequest) -> StatusResponse:
+    if not req.device:
+        raise HTTPException(status_code=400, detail="device is required.")
+    return await asyncio.to_thread(serial_manager.disconnect_gs_port, req.device)
+
+
+@app.post("/api/ports/gs/uplink", response_model=StatusResponse)
+async def select_uplink_station(req: SelectUplinkRequest) -> StatusResponse:
+    try:
+        return await asyncio.to_thread(serial_manager.select_uplink_station, req.station_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/ports/tx", response_model=StatusResponse)
@@ -148,8 +178,33 @@ async def set_tx_recovery(req: TxRecoveryRequest) -> TxRecoveryResponse:
 @app.post("/api/dev/rx-command", response_model=RxCommandResponse)
 async def send_rx_command(req: RxCommandRequest) -> RxCommandResponse:
     try:
-        reply = await asyncio.to_thread(serial_manager.send_rx_command, req.command)
-        return RxCommandResponse(command=req.command, sent=True, reply=reply)
+        reply, replies = await asyncio.to_thread(
+            serial_manager.send_rx_command, req.command, req.station_id
+        )
+        return RxCommandResponse(command=req.command, sent=True, reply=reply, replies=replies)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/dev/gs-noise", response_model=GsNoiseScanResponse)
+async def scan_gs_noise() -> GsNoiseScanResponse:
+    try:
+        return await asyncio.to_thread(serial_manager.scan_gs_noise)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/lora/set-gs-mask", response_model=LoraAckResponse)
+async def lora_set_gs_mask(req: LoraSetGsMaskRequest) -> LoraAckResponse:
+    try:
+        ack = await asyncio.to_thread(
+            serial_manager.lora_set_gs_mask, req.mask, req.station_id
+        )
+        return LoraAckResponse(**ack)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -159,7 +214,9 @@ async def send_rx_command(req: RxCommandRequest) -> RxCommandResponse:
 @app.post("/api/lora/set-recovery-channel", response_model=LoraAckResponse)
 async def lora_set_recovery_channel(req: LoraSetRecChRequest) -> LoraAckResponse:
     try:
-        ack = await asyncio.to_thread(serial_manager.lora_set_recovery_channel, req.ch)
+        ack = await asyncio.to_thread(
+            serial_manager.lora_set_recovery_channel, req.ch, req.station_id
+        )
         return LoraAckResponse(**ack)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -168,9 +225,10 @@ async def lora_set_recovery_channel(req: LoraSetRecChRequest) -> LoraAckResponse
 
 
 @app.post("/api/lora/flash/info", response_model=LoraAckResponse)
-async def lora_flash_info() -> LoraAckResponse:
+async def lora_flash_info(req: Optional[LoraTargetRequest] = Body(default=None)) -> LoraAckResponse:
     try:
-        ack = await asyncio.to_thread(serial_manager.lora_get_flash_info)
+        station_id = req.station_id if req else None
+        ack = await asyncio.to_thread(serial_manager.lora_get_flash_info, station_id)
         return LoraAckResponse(**ack)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -179,9 +237,10 @@ async def lora_flash_info() -> LoraAckResponse:
 
 
 @app.post("/api/lora/flash/erase", response_model=LoraAckResponse)
-async def lora_flash_erase() -> LoraAckResponse:
+async def lora_flash_erase(req: Optional[LoraTargetRequest] = Body(default=None)) -> LoraAckResponse:
     try:
-        ack = await asyncio.to_thread(serial_manager.lora_erase_flash)
+        station_id = req.station_id if req else None
+        ack = await asyncio.to_thread(serial_manager.lora_erase_flash, station_id)
         return LoraAckResponse(**ack)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -192,7 +251,9 @@ async def lora_flash_erase() -> LoraAckResponse:
 @app.post("/api/lora/flash/dump/start", response_model=LoraAckResponse)
 async def lora_flash_dump_start(req: LoraDumpStartRequest) -> LoraAckResponse:
     try:
-        ack = await asyncio.to_thread(serial_manager.lora_start_dump, req.start_chunk)
+        ack = await asyncio.to_thread(
+            serial_manager.lora_start_dump, req.start_chunk, req.station_id
+        )
         return LoraAckResponse(**ack)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -201,9 +262,10 @@ async def lora_flash_dump_start(req: LoraDumpStartRequest) -> LoraAckResponse:
 
 
 @app.post("/api/lora/flash/dump/abort")
-async def lora_flash_dump_abort() -> dict:
+async def lora_flash_dump_abort(req: Optional[LoraTargetRequest] = Body(default=None)) -> dict:
     try:
-        reply = await asyncio.to_thread(serial_manager.lora_abort_dump)
+        station_id = req.station_id if req else None
+        reply = await asyncio.to_thread(serial_manager.lora_abort_dump, station_id)
         return {"status": "ok", "reply": reply}
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
